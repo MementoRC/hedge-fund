@@ -1,15 +1,19 @@
-"""Tests for the circuit breakers: daily loss and drawdown at the latest NAV point."""
+"""Tests for the circuit breakers: daily loss, and the drawdown latch with flatten and re-arm."""
 
 import dataclasses
+import random
 from datetime import date, timedelta
 
 import pytest
 
-from hedge_fund.domain.risk import BreakerState, NavPoint
+from hedge_fund.domain.risk import BreakerState, LatchPoint, LatchState, LatchStatus, NavPoint
 from hedge_fund.engine.risk.breakers import (
     DEFAULT_BREAKERS,
+    EMPTY_LATCH,
     BreakerParams,
     check_breakers,
+    drawdown_latch,
+    latch_history,
     validate_breakers,
 )
 
@@ -26,11 +30,20 @@ def _nav(*values: float) -> tuple[NavPoint, ...]:
     return tuple(NavPoint(date=START + timedelta(days=i), nav=v) for i, v in enumerate(values))
 
 
+def _day(offset: int) -> date:
+    return START + timedelta(days=offset)
+
+
+def _points(*rows: tuple[int, float, bool]) -> tuple[LatchPoint, ...]:
+    """One LatchPoint per (day offset from START, nav, is_flat) row."""
+    return tuple(LatchPoint(date=_day(d), nav=v, is_flat=f) for d, v, f in rows)
+
+
 # --- params ----------------------------------------------------------------
 
 
 def test_default_params() -> None:
-    assert BreakerParams(daily_loss=0.025, drawdown=0.08) == DEFAULT_BREAKERS
+    assert BreakerParams(daily_loss=0.025, drawdown=0.08, rearm_after_days=28) == DEFAULT_BREAKERS
 
 
 @pytest.mark.parametrize("field", ["daily_loss", "drawdown"])
@@ -169,3 +182,133 @@ def test_rejects_non_positive_or_non_finite_nav(value: float) -> None:
 def test_rejects_dates_not_strictly_ascending(history: tuple[NavPoint, ...]) -> None:
     with pytest.raises(ValueError, match="strictly ascending"):
         check_breakers(history)
+
+
+# --- drawdown latch ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("value", [0, -1, True, 1.5, "x"])
+def test_rejects_a_rearm_after_days_that_is_not_a_positive_int(value: object) -> None:
+    params = dataclasses.replace(DEFAULT_BREAKERS, rearm_after_days=value)
+    with pytest.raises(ValueError, match="rearm_after_days must be an int >= 1"):
+        drawdown_latch((), params=params)
+
+
+def test_invalid_thresholds_are_rejected_before_the_series() -> None:
+    with pytest.raises(ValueError, match="0 < drawdown < 1"):
+        drawdown_latch((), params=BreakerParams(drawdown=1.0))
+
+
+def test_an_empty_series_is_armed_with_no_peak() -> None:
+    assert drawdown_latch(()) == EMPTY_LATCH
+    assert LatchState(LatchStatus.ARMED, None, None, None, None) == EMPTY_LATCH
+    assert latch_history(()) == ()
+
+
+def test_a_flat_nav_series_never_latches() -> None:
+    points = _points((0, 100.0, False), (1, 100.0, False), (2, 100.0, True))
+    assert drawdown_latch(points) == LatchState(LatchStatus.ARMED, None, None, 100.0, None)
+
+
+def test_an_exact_eight_percent_drawdown_latches() -> None:
+    points = _points((0, 100.0, False), (1, 92.0, False))
+    assert drawdown_latch(points) == LatchState(LatchStatus.LATCHED, _day(1), None, 100.0, None)
+
+
+def test_a_trip_with_no_flat_snapshot_stays_latched_past_the_cooldown() -> None:
+    points = _points((0, 100.0, False), (1, 90.0, False), (60, 95.0, False))
+    assert drawdown_latch(points) == LatchState(LatchStatus.LATCHED, _day(1), None, 100.0, None)
+
+
+def test_a_latched_book_that_is_not_flat_ignores_a_recovery() -> None:
+    points = _points((0, 100.0, False), (1, 90.0, False), (2, 120.0, False))
+    assert drawdown_latch(points) == LatchState(LatchStatus.LATCHED, _day(1), None, 100.0, None)
+
+
+def test_flat_on_day_f_rearms_at_the_first_snapshot_on_or_after_f_plus_28_days() -> None:
+    # Flat from day 3, so the cooldown ends on day 31; day 30 is still latched.
+    points = _points(
+        (0, 100.0, False),
+        (1, 90.0, False),
+        (3, 89.0, True),
+        (30, 88.0, True),
+        (31, 87.0, True),
+        (40, 86.0, True),
+    )
+    assert drawdown_latch(points[:4]) == LatchState(
+        LatchStatus.LATCHED, _day(1), _day(3), 100.0, None
+    )
+    assert drawdown_latch(points[:5]) == LatchState(
+        LatchStatus.ARMED, _day(1), _day(3), 87.0, _day(31)
+    )
+    assert drawdown_latch(points).peak == 87.0  # 86 is 1.1% under the re-based peak
+
+
+def test_a_sparse_series_rearms_at_the_first_snapshot_past_the_cooldown() -> None:
+    points = _points((0, 100.0, False), (1, 90.0, False), (2, 90.0, True), (45, 91.0, True))
+    assert drawdown_latch(points) == LatchState(LatchStatus.ARMED, _day(1), _day(2), 91.0, _day(45))
+
+
+def test_a_second_eight_percent_drop_from_the_new_peak_latches_again() -> None:
+    points = _points(
+        (0, 100.0, False),
+        (1, 90.0, False),
+        (3, 89.0, True),
+        (31, 87.0, True),
+        (32, 80.04, False),  # 87 * 0.92
+    )
+    assert drawdown_latch(points) == LatchState(LatchStatus.LATCHED, _day(32), None, 87.0, _day(31))
+
+
+def test_a_trip_on_a_flat_point_does_not_start_the_cooldown() -> None:
+    # Rule (a): the flat-looking trip day may hide unfilled opg buys; the count starts on day 2.
+    points = _points(
+        (0, 100.0, False), (1, 90.0, True), (2, 90.0, True), (29, 90.0, True), (30, 90.0, True)
+    )
+    assert drawdown_latch(points[:4]) == LatchState(
+        LatchStatus.LATCHED, _day(1), _day(2), 100.0, None
+    )
+    assert drawdown_latch(points).rearm_date == _day(30)
+
+
+def test_a_flat_looking_point_while_armed_does_not_touch_the_latch() -> None:
+    # Rule (b): an armed book may look flat with buys pending; nothing is counted.
+    points = _points((0, 100.0, True), (1, 99.0, True), (2, 100.0, False))
+    assert drawdown_latch(points) == LatchState(LatchStatus.ARMED, None, None, 100.0, None)
+
+
+def test_no_new_trip_while_latched() -> None:
+    points = _points((0, 100.0, False), (1, 90.0, False), (2, 80.0, False))
+    assert drawdown_latch(points) == LatchState(LatchStatus.LATCHED, _day(1), None, 100.0, None)
+
+
+def test_after_a_rearm_the_next_trip_is_measured_from_the_rebased_peak() -> None:
+    # 79 is 21% under the old peak 100 but only 7.1% under the re-based 85.
+    points = _points(
+        (0, 100.0, False), (1, 90.0, False), (2, 90.0, True), (30, 85.0, True), (31, 79.0, False)
+    )
+    assert drawdown_latch(points) == LatchState(LatchStatus.ARMED, _day(1), _day(2), 85.0, _day(30))
+
+
+@pytest.mark.parametrize("value", [0.0, -1.0, NAN, INF, True])
+def test_a_nav_at_or_below_zero_still_raises(value: float) -> None:
+    with pytest.raises(ValueError, match="nav must be a finite number > 0"):
+        drawdown_latch(_points((0, 100.0, False), (1, value, False)))
+
+
+def test_latch_dates_must_be_strictly_ascending() -> None:
+    with pytest.raises(ValueError, match="strictly ascending"):
+        drawdown_latch(_points((1, 100.0, False), (0, 100.0, False)))
+
+
+@pytest.mark.parametrize("seed", range(100))
+def test_prefix_replay_is_deterministic(seed: int) -> None:
+    rng = random.Random(seed)
+    day, rows = 0, []
+    for _ in range(rng.randint(1, 60)):
+        day += rng.randint(1, 10)
+        rows.append((day, rng.choice((rng.uniform(50.0, 150.0), 100.0, 92.0)), rng.random() < 0.4))
+    points = _points(*rows)
+    states = latch_history(points)
+    assert latch_history(points) == states
+    assert [drawdown_latch(points[: end + 1]) for end in range(len(points))] == list(states)

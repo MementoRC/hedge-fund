@@ -41,7 +41,7 @@ from hedge_fund.services.backtest import (
     run_backtest,
 )
 from hedge_fund.services.cycle import CycleDeps
-from tests.factories import make_frozen_data
+from tests.factories import make_closes, make_frozen_data
 from tests.fakes import (
     InMemoryReportStore,
     InMemoryResearchStore,
@@ -52,6 +52,7 @@ from tests.fakes import (
 START = date(2024, 1, 29)
 END = date(2024, 2, 2)  # Jan 29, 30, 31, Feb 1, 2: one rebalance, Feb 1
 FEB_1 = date(2024, 2, 1)
+HALTED = CycleOutcome.HALTED_PREFLIGHT
 
 
 def _planned(deps: CycleDeps, as_of: date) -> Shortlist:
@@ -460,6 +461,33 @@ def test_a_cycle_report_without_a_shortlist_is_accepted() -> None:
         return _cycle_report(as_of, now(), CycleOutcome.SUBMITTED, None)
 
     assert run_backtest(_deps(), start=START, end=END, cycle=cycle).rebalances == 1
+
+
+def _half_year_deps(**changes: Any) -> BacktestDeps:
+    """A store of 130 business days from 2024-01-01: six rebalance days, Jan..Jun."""
+    days = pd.bdate_range("2024-01-01", periods=130)
+    closes = make_closes(["AAA", "BBB", "SPY"], n_days=130).set_axis(days, axis=0)
+    data = make_frozen_data(closes=closes, opens=closes * 0.99, end=days[-1].date())
+    return _deps(data, **changes)
+
+
+def test_a_run_of_halted_rebalances_past_the_limit_is_flagged() -> None:
+    deps = _half_year_deps(max_halt_streak=2)
+    report, cycle, _ = _run(deps, start=date(2024, 1, 1), end=deps.data.end, outcome=HALTED)
+    assert len(cycle.calls) == report.rebalances > 2
+    assert report.metrics.honesty.max_halt_streak >= 3
+    assert report.metrics.honesty.halt_streak_exceeded is True
+
+
+def test_a_healthy_run_is_not_flagged_for_halts() -> None:
+    deps = _half_year_deps(max_halt_streak=2)
+    report, _, _ = _run(deps, start=date(2024, 1, 1), end=deps.data.end)
+    assert report.metrics.honesty.max_halt_streak == 0
+    assert report.metrics.honesty.halt_streak_exceeded is False
+
+
+def test_the_halt_streak_limit_defaults_to_six() -> None:
+    assert _deps().max_halt_streak == 6
 
 
 def test_report_fields() -> None:

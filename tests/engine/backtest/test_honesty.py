@@ -12,7 +12,7 @@ import pytest
 from hedge_fund.domain.backtest import SimEvent, SimEventKind
 from hedge_fund.domain.cycle import CycleOutcome
 from hedge_fund.domain.risk import NavPoint
-from hedge_fund.engine.backtest.honesty import breaker_days, honesty
+from hedge_fund.engine.backtest.honesty import breaker_days, honesty, longest_halt_streak
 from hedge_fund.engine.risk.breakers import BreakerParams, check_breakers
 
 D0 = date(2024, 1, 1)
@@ -111,6 +111,39 @@ def test_honesty_of_a_quiet_run_is_all_zero():
         0,
         0,
     )
+
+
+H = CycleOutcome.HALTED_PREFLIGHT
+OK = CycleOutcome.SUBMITTED
+
+
+@pytest.mark.parametrize(
+    ("outcomes", "streak"),
+    [
+        ((), 0),
+        ((OK, CycleOutcome.BLOCKED, CycleOutcome.NOTHING_TO_DO), 0),
+        ((H, H, OK, H), 2),
+        ((H, OK, H, H, H, OK, H, H), 3),
+        ((H, H, H, H), 4),
+        ((H, H, CycleOutcome.BLOCKED, H, H), 2),
+    ],
+)
+def test_longest_halt_streak(outcomes, streak):
+    assert longest_halt_streak(outcomes) == streak
+
+
+def test_honesty_reports_the_halt_streak_of_the_reports():
+    reports = tuple(_Facts(o) for o in (H, H, H, OK, H))
+    result = honesty(reports, (), CURVE, flagged=(), max_halt_streak=2)
+    assert result.max_halt_streak == 3
+    assert result.halt_streak_exceeded is True
+
+
+def test_honesty_does_not_flag_a_streak_at_the_limit():
+    reports = tuple(_Facts(o) for o in (H, H, OK, H))
+    result = honesty(reports, (), CURVE, flagged=(), max_halt_streak=2)
+    assert result.max_halt_streak == 2
+    assert result.halt_streak_exceeded is False
 
 
 def test_a_reject_without_a_reason_raises():

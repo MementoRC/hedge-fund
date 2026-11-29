@@ -863,6 +863,8 @@ def _honesty_lines(honesty: Honesty) -> list[str]:
         f"breaker days would trip: daily {honesty.daily_breaker_days}, "
         f"drawdown {honesty.drawdown_breaker_days}",
         f"cycle outcomes: {_counts(honesty.outcomes)}",
+        f"halt streak {honesty.max_halt_streak}"
+        + (" (exceeds limit)" if honesty.halt_streak_exceeded else ""),
     ]
 
 

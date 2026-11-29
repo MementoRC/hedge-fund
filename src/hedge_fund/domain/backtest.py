@@ -242,6 +242,8 @@ class Honesty:
     daily_breaker_days: int
     drawdown_breaker_days: int
     outcomes: Mapping[str, int]
+    max_halt_streak: int = 0
+    halt_streak_exceeded: bool = False
 
 
 @dataclass(frozen=True)

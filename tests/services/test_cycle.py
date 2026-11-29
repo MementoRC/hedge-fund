@@ -662,6 +662,24 @@ def test_a_missing_or_stale_price_fails_closed_before_orders(
     assert (report.order_prices, report.plan) == (None, None)
 
 
+def test_held_prices_fetch_only_the_held_names_over_held_price_days() -> None:
+    provider = FakeProvider(FRAME, SECTORS)
+    prices = cycle._held_prices(provider, ["T0", HELD_OUTSIDE], as_of=AS_OF)
+    window = AS_OF - timedelta(days=cycle.HELD_PRICE_DAYS)
+    assert provider.closes_calls == [(("T0", HELD_OUTSIDE), window, AS_OF)]
+    last = FRAME.iloc[-1]
+    assert prices == {
+        "T0": (float(last["T0"]), AS_OF),
+        HELD_OUTSIDE: (float(last[HELD_OUTSIDE]), AS_OF),
+    }
+
+
+def test_held_prices_refuse_a_close_more_than_seven_days_old() -> None:
+    provider = FakeProvider(_stale("T0", "2026-09-16"), SECTORS)
+    with pytest.raises(ValueError, match=re.escape("T0 (last close 2026-09-16)")):
+        cycle._held_prices(provider, ["T0"], as_of=AS_OF)
+
+
 @pytest.mark.parametrize(
     ("changes", "options", "stage", "message"),
     [

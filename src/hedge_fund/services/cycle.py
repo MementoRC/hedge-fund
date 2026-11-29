@@ -7,7 +7,7 @@ ERROR / INTERRUPTED report naming the failed stage, then re-raises.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
@@ -644,6 +644,15 @@ def _order_prices(
         fetched = provider.closes(missing, as_of - timedelta(days=HELD_PRICE_DAYS), as_of)
         closes = pd.concat([closes, fetched], axis=1)
     return order_prices(closes, needed, as_of=as_of)
+
+
+def _held_prices(
+    provider: DataProvider, tickers: Sequence[str], *, as_of: date
+) -> dict[str, tuple[float, date]]:
+    """A price for every held name, from closes over the last ``HELD_PRICE_DAYS`` calendar
+    days; ``order_prices`` raises ValueError for one with no close within 7 days."""
+    closes = provider.closes(tickers, as_of - timedelta(days=HELD_PRICE_DAYS), as_of)
+    return order_prices(closes, tickers, as_of=as_of)
 
 
 def _check_not_a_moving_read(as_of: date, today: date, started_at: datetime) -> None:

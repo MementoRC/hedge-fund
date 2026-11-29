@@ -88,7 +88,11 @@ class RiskBreakdown:
 
 @dataclass(frozen=True)
 class BreakerState:
-    """Circuit breakers at the latest NAV point; ``daily_loss`` is the signed last return."""
+    """Circuit breakers at the latest NAV point; ``daily_loss`` is the signed last return.
+
+    ``drawdown`` is measured from the drawdown latch's peak (the peak since its last re-arm),
+    and ``drawdown_tripped`` is True while the latch is LATCHED.
+    """
 
     daily_loss: float
     drawdown: float

@@ -39,6 +39,15 @@ def _points(*rows: tuple[int, float, bool]) -> tuple[LatchPoint, ...]:
     return tuple(LatchPoint(date=_day(d), nav=v, is_flat=f) for d, v, f in rows)
 
 
+def _unflat(nav: tuple[NavPoint, ...]) -> tuple[LatchPoint, ...]:
+    return tuple(LatchPoint(date=p.date, nav=p.nav, is_flat=False) for p in nav)
+
+
+def _check(nav: tuple[NavPoint, ...], *, params: BreakerParams = DEFAULT_BREAKERS) -> BreakerState:
+    """``check_breakers`` with the latch of a book that is never flat (it never re-arms)."""
+    return check_breakers(nav, drawdown_latch(_unflat(nav), params=params), params=params)
+
+
 # --- params ----------------------------------------------------------------
 
 
@@ -51,7 +60,7 @@ def test_default_params() -> None:
 def test_rejects_non_finite_or_non_numeric_thresholds(field: str, value: object) -> None:
     params = dataclasses.replace(DEFAULT_BREAKERS, **{field: value})
     with pytest.raises(ValueError, match=f"{field} must be a finite number"):
-        check_breakers((), params=params)
+        _check((), params=params)
 
 
 @pytest.mark.parametrize("field", ["daily_loss", "drawdown"])
@@ -59,7 +68,7 @@ def test_rejects_non_finite_or_non_numeric_thresholds(field: str, value: object)
 def test_rejects_thresholds_outside_zero_one(field: str, value: float) -> None:
     params = dataclasses.replace(DEFAULT_BREAKERS, **{field: value})
     with pytest.raises(ValueError, match=f"0 < {field} < 1"):
-        check_breakers((), params=params)
+        _check((), params=params)
 
 
 def test_type_errors_precede_range_errors() -> None:
@@ -75,11 +84,11 @@ def test_accepts_thresholds_just_inside_zero_one() -> None:
 
 
 def test_empty_history_trips_nothing() -> None:
-    assert check_breakers(()) == QUIET
+    assert _check(()) == QUIET
 
 
 def test_single_point_has_no_daily_loss_and_no_drawdown() -> None:
-    assert check_breakers(_nav(100.0)) == QUIET
+    assert _check(_nav(100.0)) == QUIET
 
 
 @pytest.mark.parametrize(
@@ -89,14 +98,14 @@ def test_single_point_has_no_daily_loss_and_no_drawdown() -> None:
 )
 def test_daily_loss_threshold_is_inclusive(last: float, tripped: bool) -> None:
     # 32 -> 31 is a -1/32 day; the drawdown (also 1/32) stays below 1/8.
-    state = check_breakers(_nav(32.0, last), params=DYADIC)
+    state = _check(_nav(32.0, last), params=DYADIC)
     assert state.daily_tripped is tripped
     assert state.drawdown_tripped is False
     assert state.daily_loss == pytest.approx(last / 32 - 1)
 
 
 def test_daily_loss_at_the_threshold_is_exact() -> None:
-    assert check_breakers(_nav(32.0, 31.0), params=DYADIC).daily_loss == -1 / 32
+    assert _check(_nav(32.0, 31.0), params=DYADIC).daily_loss == -1 / 32
 
 
 @pytest.mark.parametrize(
@@ -105,18 +114,18 @@ def test_daily_loss_at_the_threshold_is_exact() -> None:
     ids=["at", "past", "short"],
 )
 def test_drawdown_threshold_is_inclusive(last: float, tripped: bool) -> None:
-    # Peak 8, then 6, then ~7: the last day is a gain, so only the drawdown can trip.
-    state = check_breakers(_nav(8.0, 6.0, last), params=DYADIC)
+    # A slow slide from the peak 8 (every day above -1/32): only the last point can reach 1/8.
+    state = _check(_nav(8.0, 7.8, 7.6, 7.4, 7.2, last), params=DYADIC)
     assert state.drawdown_tripped is tripped
     assert state.daily_tripped is False
     assert state.drawdown == pytest.approx(1 - last / 8)
 
 
 def test_default_thresholds() -> None:
-    assert check_breakers(_nav(100.0, 97.0)).daily_tripped is True  # -3%
-    assert check_breakers(_nav(100.0, 98.0)).daily_tripped is False  # -2%
-    assert check_breakers(_nav(100.0, 90.0, 91.0)).drawdown_tripped is True  # 9%
-    assert check_breakers(_nav(100.0, 90.0, 93.0)).drawdown_tripped is False  # 7%
+    assert _check(_nav(100.0, 97.0)).daily_tripped is True  # -3%
+    assert _check(_nav(100.0, 98.0)).daily_tripped is False  # -2%
+    assert _check(_nav(100.0, 90.0, 91.0)).drawdown_tripped is True  # 9%
+    assert _check(_nav(100.0, 98.0, 96.0, 94.0, 93.0)).drawdown_tripped is False  # 7%
 
 
 @pytest.mark.parametrize(
@@ -126,7 +135,7 @@ def test_default_thresholds() -> None:
 def test_drawdown_trips_at_exactly_the_default_limit_despite_float_rounding(
     peak: float, last: float
 ) -> None:
-    state = check_breakers(_nav(peak, last))
+    state = _check(_nav(peak, last))
     assert state.drawdown_tripped is True
     assert state.drawdown == 1 - last / peak  # reported value stays the raw computation
 
@@ -138,28 +147,27 @@ def test_drawdown_trips_at_exactly_the_default_limit_despite_float_rounding(
 def test_daily_loss_trips_at_exactly_the_default_limit_despite_float_rounding(
     before: float, after: float
 ) -> None:
-    state = check_breakers(_nav(before, after))
+    state = _check(_nav(before, after))
     assert state.daily_tripped is True
     assert state.daily_loss == after / before - 1  # reported value stays the raw computation
 
 
 def test_just_inside_the_default_limits_does_not_trip() -> None:
-    drawdown = check_breakers(_nav(100.0, 92.01))
+    drawdown = _check(_nav(100.0, 92.01))
     assert drawdown.drawdown_tripped is False
-    daily = check_breakers(_nav(100.0, 97.51))
+    daily = _check(_nav(100.0, 97.51))
     assert daily.daily_tripped is False
 
 
-def test_new_high_resets_the_drawdown() -> None:
-    # The 10% drawdown at 90 is history: the latest point is a new high.
-    state = check_breakers(_nav(100.0, 90.0, 101.0))
+def test_a_new_high_while_armed_resets_the_drawdown() -> None:
+    state = _check(_nav(100.0, 95.0, 101.0))
     assert state.drawdown == 0.0
     assert state.drawdown_tripped is False
 
 
 def test_drawdown_is_measured_from_the_running_peak() -> None:
     # 110 is above the first point but 8.3% below the 120 peak; the last day is -1.8%.
-    state = check_breakers(_nav(100.0, 120.0, 112.0, 110.0))
+    state = _check(_nav(100.0, 120.0, 112.0, 110.0))
     assert state.drawdown == pytest.approx(1 - 110 / 120)
     assert state.drawdown_tripped is True
     assert state.daily_tripped is False
@@ -168,7 +176,7 @@ def test_drawdown_is_measured_from_the_running_peak() -> None:
 @pytest.mark.parametrize("value", [0.0, -1.0, NAN, INF, True])
 def test_rejects_non_positive_or_non_finite_nav(value: float) -> None:
     with pytest.raises(ValueError, match="nav must be a finite number > 0"):
-        check_breakers(_nav(100.0, value))
+        _check(_nav(100.0, value))
 
 
 @pytest.mark.parametrize(
@@ -181,7 +189,34 @@ def test_rejects_non_positive_or_non_finite_nav(value: float) -> None:
 )
 def test_rejects_dates_not_strictly_ascending(history: tuple[NavPoint, ...]) -> None:
     with pytest.raises(ValueError, match="strictly ascending"):
-        check_breakers(history)
+        _check(history)
+
+
+def test_a_new_high_after_a_trip_does_not_clear_it() -> None:
+    # The book never went flat: the latch holds and its peak stays at 100.
+    state = _check(_nav(100.0, 90.0, 101.0))
+    assert state.drawdown_tripped is True
+    assert state.drawdown == pytest.approx(-0.01)
+
+
+def test_the_drawdown_is_measured_from_the_latch_peak_not_the_all_time_high() -> None:
+    # Tripped at 90, flat from day 2, re-armed on day 30 at 85: level with the re-based peak.
+    points = _points((0, 100.0, False), (1, 90.0, False), (2, 90.0, True), (30, 85.0, True))
+    nav = tuple(NavPoint(p.date, p.nav) for p in points)
+    state = check_breakers(nav, drawdown_latch(points))
+    assert state.drawdown == 0.0
+    assert state.drawdown_tripped is False
+    assert state.daily_loss == pytest.approx(85 / 90 - 1)
+
+
+def test_a_non_empty_history_needs_a_latch_with_a_peak() -> None:
+    with pytest.raises(ValueError, match="the latch has no peak"):
+        check_breakers(_nav(100.0), EMPTY_LATCH)
+
+
+def test_an_empty_history_trips_nothing_whatever_the_latch() -> None:
+    latched = LatchState(LatchStatus.LATCHED, START, None, 100.0, None)
+    assert check_breakers((), latched) == QUIET
 
 
 # --- drawdown latch ----------------------------------------------------------

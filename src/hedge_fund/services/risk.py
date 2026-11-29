@@ -7,13 +7,14 @@ import math
 import pandas as pd
 
 from hedge_fund.domain.portfolio import TargetPortfolio
-from hedge_fund.domain.risk import NavHistory, RiskVerdict
+from hedge_fund.domain.risk import LatchPoint, NavHistory, RiskVerdict
 from hedge_fund.domain.snapshot import PriceSnapshot
 from hedge_fund.engine.portfolio.risk_model import DEFAULT_RISK, RiskParams, validate_risk_params
 from hedge_fund.engine.risk.breakers import (
     DEFAULT_BREAKERS,
     BreakerParams,
     check_breakers,
+    drawdown_latch,
     validate_breakers,
 )
 from hedge_fund.engine.risk.factor_model import decompose, empty_breakdown, fit_factor_model
@@ -54,7 +55,10 @@ def assess_portfolio(
     validate_limits(limits)
     validate_breakers(breakers)
     validate_risk_params(risk)
-    state = check_breakers(nav, params=breakers)
+    latch = drawdown_latch(
+        tuple(LatchPoint(date=p.date, nav=p.nav, is_flat=False) for p in nav), params=breakers
+    )
+    state = check_breakers(nav, latch, params=breakers)
     weights = {p.ticker: p.weight for p in target.positions}
     if weights:
         model = fit_factor_model(snapshot.closes, benchmark, snapshot.sectors, params=risk)

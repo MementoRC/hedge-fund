@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import random
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -13,7 +14,7 @@ from hedge_fund.domain.backtest import SimEvent, SimEventKind
 from hedge_fund.domain.cycle import CycleOutcome
 from hedge_fund.domain.risk import NavPoint
 from hedge_fund.engine.backtest.honesty import breaker_days, honesty, longest_halt_streak
-from hedge_fund.engine.risk.breakers import BreakerParams, check_breakers
+from hedge_fund.engine.risk.breakers import BreakerParams
 
 D0 = date(2024, 1, 1)
 
@@ -41,6 +42,16 @@ def test_an_empty_curve_has_no_breaker_days():
     assert breaker_days(()) == (0, 0)
 
 
+def _stateless_days(curve: tuple[NavPoint, ...]) -> tuple[int, int]:
+    """Per-day stateless checks at the defaults: a -2.5% day, 8% under the running peak."""
+    daily = sum(
+        after.nav / before.nav - 1 <= -0.025 + 1e-9 for before, after in itertools.pairwise(curve)
+    )
+    peaks = itertools.accumulate((p.nav for p in curve), max)
+    drawdown = sum(1 - p.nav / peak >= 0.08 - 1e-9 for p, peak in zip(curve, peaks, strict=True))
+    return daily, drawdown
+
+
 @pytest.mark.parametrize("seed", range(200))
 def test_breaker_days_match_the_per_prefix_check(seed):
     rng = random.Random(seed)
@@ -48,9 +59,7 @@ def test_breaker_days_match_the_per_prefix_check(seed):
         rng.choice((rng.uniform(1.0, 200.0), 100.0, 92.0, 97.5)) for _ in range(rng.randint(1, 40))
     ]
     curve = _curve(*values)
-    states = [check_breakers(curve[: end + 1]) for end in range(len(curve))]
-    expected = (sum(s.daily_tripped for s in states), sum(s.drawdown_tripped for s in states))
-    assert breaker_days(curve) == expected
+    assert breaker_days(curve) == _stateless_days(curve)
 
 
 # --- honesty ---

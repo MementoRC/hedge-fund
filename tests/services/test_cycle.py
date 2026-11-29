@@ -116,6 +116,22 @@ def _current(now: datetime = EVENING, *, as_of: date = AS_OF) -> AccountSnapshot
     return AccountSnapshot(as_of=as_of, observed_at=now, equity=EQUITY, holdings=())
 
 
+LONG_SHORT = (Holding(ticker="T0", shares=10), Holding(ticker=HELD_OUTSIDE, shares=-5))
+
+
+def _rearmed_store() -> InMemorySnapshotStore:
+    """Tripped on Aug 2 holding LONG_SHORT, flat from Aug 3, re-armed on Aug 31 (Aug 3 + 28
+    days) at 1,000,000: 8.3% under the all-time peak, level with the re-based one."""
+    held = [
+        dataclasses.replace(_read(date(2026, 8, 1), 1_090_000.0), holdings=LONG_SHORT),
+        dataclasses.replace(_read(date(2026, 8, 2), EQUITY), holdings=LONG_SHORT),
+    ]
+    flat = [
+        _read(day, EQUITY) for day in (date(2026, 8, 3), date(2026, 8, 31), AS_OF - timedelta(1))
+    ]
+    return InMemorySnapshotStore([*held, *flat])
+
+
 def _untouched(world: World) -> None:
     """No data, research, approval or broker write happened."""
     assert world.prices.closes_calls == []
@@ -239,6 +255,12 @@ def test_a_drawdown_halts_too() -> None:
     world = World(snapshot_store=InMemorySnapshotStore(reads))
     assert _run(world).outcome is CycleOutcome.HALTED_PREFLIGHT
     _untouched(world)
+
+
+def test_a_rearmed_latch_passes_the_preflight() -> None:
+    world = World(snapshot_store=_rearmed_store())
+    report = _run(world, options=DRY)
+    assert report.outcome is CycleOutcome.DRY_RUN
 
 
 def test_a_dry_run_halts_on_todays_read_without_saving_it() -> None:

@@ -27,7 +27,7 @@ from hedge_fund.domain.research import ResearchResult
 from hedge_fund.domain.risk import NavHistory, RiskVerdict
 from hedge_fund.domain.shortlist import Shortlist
 from hedge_fund.domain.snapshot import PriceSnapshot
-from hedge_fund.engine.account import nav_history
+from hedge_fund.engine.account import latch_points, nav_history
 from hedge_fund.engine.cost import check_budget, estimate, history_costs, spend
 from hedge_fund.engine.cost import plan as plan_budget
 from hedge_fund.engine.dates import previous_weekday
@@ -51,7 +51,12 @@ from hedge_fund.engine.portfolio.correlation import DEFAULT_CORRELATION, Correla
 from hedge_fund.engine.portfolio.optimize import DEFAULT_OPTIMIZE, OptimizeParams
 from hedge_fund.engine.portfolio.risk_model import DEFAULT_RISK, RiskParams
 from hedge_fund.engine.research.conviction import DEFAULT_CONVICTION, ConvictionParams
-from hedge_fund.engine.risk.breakers import DEFAULT_BREAKERS, BreakerParams, check_breakers
+from hedge_fund.engine.risk.breakers import (
+    DEFAULT_BREAKERS,
+    BreakerParams,
+    check_breakers,
+    drawdown_latch,
+)
 from hedge_fund.engine.risk.limits import DEFAULT_LIMITS, RiskLimits
 from hedge_fund.engine.shortlist.select import DEFAULT_SHORTLIST, ShortlistParams, shortlist
 from hedge_fund.ports.account import SnapshotStore
@@ -264,9 +269,12 @@ def _cycle(
     if not options.dry_run:
         deps.snapshot_store.save(current)
     run.stage = "nav"
-    nav = nav_history((*deps.snapshot_store.snapshots(), current), as_of=run.as_of)
+    snapshots = (*deps.snapshot_store.snapshots(), current)
+    nav = nav_history(snapshots, as_of=run.as_of)
+    points = latch_points(snapshots, as_of=run.as_of)
     run.stage = "preflight"
-    state = check_breakers(nav, params=deps.params.breakers)
+    latch = drawdown_latch(points, params=deps.params.breakers)
+    state = check_breakers(nav, latch, params=deps.params.breakers)
     if state.daily_tripped or state.drawdown_tripped:
         return CycleOutcome.HALTED_PREFLIGHT
     planned = _plan(deps, run, current, nav, today=today, options=options, data=data)

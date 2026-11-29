@@ -41,6 +41,18 @@ def breaker_days(nav: NavHistory, *, params: BreakerParams = DEFAULT_BREAKERS) -
     return daily, drawdown
 
 
+DEFAULT_MAX_HALT_STREAK = 6  # consecutive halted rebalances tolerated before the run is flagged
+
+
+def longest_halt_streak(outcomes: Iterable[CycleOutcome]) -> int:
+    """Longest run of consecutive outcomes that are halts (any ``HALTED_*`` member)."""
+    longest = current = 0
+    for outcome in outcomes:
+        current = current + 1 if outcome.name.startswith("HALTED") else 0
+        longest = max(longest, current)
+    return longest
+
+
 class CycleFacts(Protocol):
     """The parts of a ``CycleReport`` the counts read."""
 
@@ -64,8 +76,11 @@ def honesty(
     *,
     flagged: Iterable[str],
     params: BreakerParams = DEFAULT_BREAKERS,
+    max_halt_streak: int = DEFAULT_MAX_HALT_STREAK,
 ) -> Honesty:
     """Count drops, rejects, close-outs, would-trip days and cycle outcomes."""
+    if max_halt_streak < 0:
+        raise ValueError(f"max_halt_streak must be >= 0, got {max_halt_streak}")
     reports, events = tuple(reports), tuple(events)
     unpriced: dict[str, set[str]] = {}
     for report in reports:
@@ -78,6 +93,7 @@ def honesty(
                 raise ValueError(f"reject of {event.ticker} on {event.day} without a reason")
             rejects[event.reason] += 1
     daily, drawdown = breaker_days(nav, params=params)
+    streak = longest_halt_streak(report.outcome for report in reports)
     return Honesty(
         price_unresolved={reason: len(unpriced[reason]) for reason in sorted(unpriced)},
         fundamentals_unresolved=len(
@@ -89,4 +105,7 @@ def honesty(
         daily_breaker_days=daily,
         drawdown_breaker_days=drawdown,
         outcomes=dict(sorted(Counter(report.outcome.value for report in reports).items())),
+        max_halt_streak=streak,
+        halt_streak_exceeded=streak > max_halt_streak,
+        halt_streak_limit=max_halt_streak,
     )

@@ -321,6 +321,17 @@ def _report(run_id: str = "2024-01-01_2024-02-09_abc123def456") -> BacktestRepor
     )
 
 
+def test_halt_streak_line_never_shows_an_unknown_streak_as_zero() -> None:
+    base = _report().metrics.honesty
+    unknown = cli._halt_streak_line(base)
+    assert "unknown" in unknown
+    assert " 0" not in unknown
+    known = dataclasses.replace(
+        base, max_halt_streak=3, halt_streak_exceeded=True, halt_streak_limit=2
+    )
+    assert cli._halt_streak_line(known) == "halt streak 3 of limit 2 (exceeds limit)"
+
+
 @pytest.fixture
 def stubbed(monkeypatch: pytest.MonkeyPatch) -> list[BacktestDeps]:
     seen: list[BacktestDeps] = []

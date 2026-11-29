@@ -863,7 +863,16 @@ def _honesty_lines(honesty: Honesty) -> list[str]:
         f"breaker days would trip: daily {honesty.daily_breaker_days}, "
         f"drawdown {honesty.drawdown_breaker_days}",
         f"cycle outcomes: {_counts(honesty.outcomes)}",
+        _halt_streak_line(honesty),
     ]
+
+
+def _halt_streak_line(honesty: Honesty) -> str:
+    if honesty.max_halt_streak is None:
+        return "halt streak unknown (report predates the check)"
+    limit = "" if honesty.halt_streak_limit is None else f" of limit {honesty.halt_streak_limit}"
+    flag = " (exceeds limit)" if honesty.halt_streak_exceeded else ""
+    return f"halt streak {honesty.max_halt_streak}{limit}{flag}"
 
 
 def _fail(message: str, cause: BaseException) -> NoReturn:

@@ -8,7 +8,13 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-from hedge_fund.adapters._json import decode_float, decode_int, decode_optional, jsonable
+from hedge_fund.adapters._json import (
+    decode_bool,
+    decode_float,
+    decode_int,
+    decode_optional,
+    jsonable,
+)
 from hedge_fund.adapters._load import load_dir
 from hedge_fund.adapters.data._atomic import atomic_create
 from hedge_fund.domain.backtest import (
@@ -103,4 +109,7 @@ def _honesty(item: Mapping[str, Any]) -> Honesty:
         daily_breaker_days=decode_int(item["daily_breaker_days"]),
         drawdown_breaker_days=decode_int(item["drawdown_breaker_days"]),
         outcomes=dict(item["outcomes"]),
+        max_halt_streak=decode_optional(item.get("max_halt_streak"), decode_int),
+        halt_streak_exceeded=decode_optional(item.get("halt_streak_exceeded"), decode_bool),
+        halt_streak_limit=decode_optional(item.get("halt_streak_limit"), decode_int),
     )

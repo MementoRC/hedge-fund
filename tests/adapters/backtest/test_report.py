@@ -109,6 +109,40 @@ def test_the_round_trip_keeps_a_missing_sharpe_and_beta(tmp_path: Path) -> None:
     assert loaded == report
 
 
+def test_the_round_trip_keeps_the_halt_streak_and_its_limit(tmp_path: Path) -> None:
+    report = _report()
+    honesty = dataclasses.replace(
+        report.metrics.honesty,
+        max_halt_streak=3,
+        halt_streak_exceeded=True,
+        halt_streak_limit=2,
+    )
+    report = dataclasses.replace(
+        report, metrics=dataclasses.replace(report.metrics, honesty=honesty)
+    )
+    save_backtest_report(tmp_path, report)
+
+    [loaded] = load_backtest_reports(tmp_path).items
+
+    assert loaded.metrics.honesty.halt_streak_limit == 2
+    assert loaded == report
+
+
+def test_a_legacy_summary_reports_its_halt_streak_as_unknown(tmp_path: Path) -> None:
+    good = save_backtest_report(tmp_path, _report())
+    body = json.loads(good.read_text(encoding="utf-8"))
+    for key in ("max_halt_streak", "halt_streak_exceeded", "halt_streak_limit"):
+        body["metrics"]["honesty"].pop(key, None)
+    good.unlink()
+    (tmp_path / "backtest" / "legacy.json").write_text(json.dumps(body), encoding="utf-8")
+
+    [loaded] = load_backtest_reports(tmp_path).items
+
+    assert loaded.metrics.honesty.max_halt_streak is None
+    assert loaded.metrics.honesty.halt_streak_exceeded is None
+    assert loaded.metrics.honesty.halt_streak_limit is None
+
+
 def test_a_truncated_summary_is_unreadable_and_the_good_one_still_loads(tmp_path: Path) -> None:
     good = save_backtest_report(tmp_path, _report())
     text = good.read_text(encoding="utf-8")

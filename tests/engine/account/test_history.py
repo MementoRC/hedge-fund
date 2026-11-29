@@ -9,8 +9,8 @@ import pytest
 
 from hedge_fund.domain.account import AccountSnapshot
 from hedge_fund.domain.orders import Holding
-from hedge_fund.domain.risk import NavPoint
-from hedge_fund.engine.account.history import nav_history
+from hedge_fund.domain.risk import LatchPoint, NavPoint
+from hedge_fund.engine.account.history import latch_points, nav_history
 
 AS_OF = date(2026, 10, 23)
 EASTERN = timezone(timedelta(hours=-4))
@@ -116,6 +116,53 @@ def test_package_exports() -> None:
     import hedge_fund.engine.account as account
     from hedge_fund.engine.account.validate import validate_snapshot
 
-    assert account.__all__ == ["nav_history", "validate_snapshot"]
+    assert account.__all__ == ["latch_points", "nav_history", "validate_snapshot"]
+    assert account.latch_points is latch_points
     assert account.nav_history is nav_history
     assert account.validate_snapshot is validate_snapshot
+
+
+HELD = (Holding(ticker="AAPL", shares=10),)
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["oldest-first", "newest-first"])
+def test_latch_points_dedupe_a_date_and_take_flatness_from_its_last_read(reverse: bool) -> None:
+    # The backtest saves two reads on a cycle day (its own and the cycle's); the latest wins.
+    reads = [
+        _snap(_day(-1), 13, 101.0, holdings=HELD),
+        _snap(AS_OF, 12, 100.0, holdings=HELD),
+        _snap(AS_OF, 14, 98.0),
+        _snap(AS_OF, 13, 99.0, holdings=HELD),
+    ]
+    snapshots = list(reversed(reads)) if reverse else reads
+    assert latch_points(snapshots, as_of=AS_OF) == (
+        LatchPoint(date=_day(-1), nav=101.0, is_flat=False),
+        LatchPoint(date=AS_OF, nav=98.0, is_flat=True),
+    )
+
+
+def test_a_date_whose_last_read_holds_a_position_is_not_flat() -> None:
+    reads = [_snap(AS_OF, 12, 100.0), _snap(AS_OF, 14, 98.0, holdings=HELD)]
+    assert latch_points(reads, as_of=AS_OF) == (LatchPoint(date=AS_OF, nav=98.0, is_flat=False),)
+
+
+def test_latch_points_dates_and_navs_are_nav_historys() -> None:
+    snapshots = [
+        _snap(_day(-3), 13, 100.0),
+        _snap(_day(-2), 13, 97.0, holdings=HELD),
+        _snap(_day(-2), 9, 96.0),
+        _snap(_day(0), 13, 103.0),
+        _snap(_day(1), 13, 50.0),  # after as_of: dropped by both
+    ]
+    points = latch_points(snapshots, as_of=AS_OF)
+    assert [(p.date, p.nav) for p in points] == [
+        (p.date, p.nav) for p in nav_history(snapshots, as_of=AS_OF)
+    ]
+
+
+def test_latch_points_share_nav_historys_conflict_and_validation_rules() -> None:
+    with pytest.raises(ValueError, match="two different snapshots for 2026-10-23 observed at"):
+        latch_points([_snap(AS_OF, 13, 100.0), _snap(AS_OF, 13, 101.0)], as_of=AS_OF)
+    with pytest.raises(ValueError, match="nav must be a finite number > 0"):
+        latch_points([_snap(_day(1), 13, 0.0)], as_of=AS_OF)
+    assert latch_points([], as_of=AS_OF) == ()

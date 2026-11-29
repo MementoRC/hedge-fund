@@ -286,6 +286,7 @@ def test_run_id_format_and_determinism() -> None:
         {"costs": SimCosts(slippage_bps=10.0)},
         {"costs": SimCosts(borrow_rate=0.01)},
         {"store_digest": "b" * 64},
+        {"max_halt_streak": 2},
     ],
 )
 def test_run_id_is_sensitive_to_its_inputs(changes: dict[str, Any]) -> None:

@@ -146,6 +146,16 @@ def test_honesty_does_not_flag_a_streak_at_the_limit():
     assert result.halt_streak_exceeded is False
 
 
+def test_honesty_records_the_limit_it_compared_against():
+    result = honesty((), (), CURVE, flagged=(), max_halt_streak=4)
+    assert result.halt_streak_limit == 4
+
+
+def test_a_negative_halt_limit_is_rejected():
+    with pytest.raises(ValueError, match="max_halt_streak"):
+        honesty((), (), CURVE, flagged=(), max_halt_streak=-1)
+
+
 def test_a_reject_without_a_reason_raises():
     with pytest.raises(ValueError, match="without a reason"):
         honesty((), (_event(SimEventKind.REJECT),), CURVE, flagged=())

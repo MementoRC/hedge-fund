@@ -82,8 +82,10 @@ class BacktestDeps:
 
 
 def backtest_run_id(deps: BacktestDeps, start: date, end: date) -> str:
-    """``<start>_<end>_<sha12>``: the hash covers the digest, window, cash, costs and params."""
-    key = repr((deps.store_digest, start, end, deps.cash, deps.costs, deps.params))
+    """``<start>_<end>_<sha12>``: the hash covers digest, window, cash, costs, params, halt limit."""
+    key = repr(
+        (deps.store_digest, start, end, deps.cash, deps.costs, deps.params, deps.max_halt_streak)
+    )
     return f"{start}_{end}_{hashlib.sha256(key.encode()).hexdigest()[:12]}"
 
 

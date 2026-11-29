@@ -232,6 +232,9 @@ class Honesty:
 
     Ticker counts are distinct tickers over the whole run. ``price_unresolved`` and
     ``rejects`` are keyed by reason; ``outcomes`` by ``CycleOutcome`` value.
+    ``max_halt_streak`` is the longest observed run of halted rebalances, ``halt_streak_limit``
+    the limit it was compared against; all three halt fields are ``None`` for a report
+    stored before they existed (unknown, not zero).
     """
 
     price_unresolved: Mapping[str, int]
@@ -242,8 +245,9 @@ class Honesty:
     daily_breaker_days: int
     drawdown_breaker_days: int
     outcomes: Mapping[str, int]
-    max_halt_streak: int = 0
-    halt_streak_exceeded: bool = False
+    max_halt_streak: int | None = None
+    halt_streak_exceeded: bool | None = None
+    halt_streak_limit: int | None = None
 
 
 @dataclass(frozen=True)

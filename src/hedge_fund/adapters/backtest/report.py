@@ -109,6 +109,7 @@ def _honesty(item: Mapping[str, Any]) -> Honesty:
         daily_breaker_days=decode_int(item["daily_breaker_days"]),
         drawdown_breaker_days=decode_int(item["drawdown_breaker_days"]),
         outcomes=dict(item["outcomes"]),
-        max_halt_streak=decode_int(item.get("max_halt_streak", 0)),
-        halt_streak_exceeded=decode_bool(item.get("halt_streak_exceeded", False)),
+        max_halt_streak=decode_optional(item.get("max_halt_streak"), decode_int),
+        halt_streak_exceeded=decode_optional(item.get("halt_streak_exceeded"), decode_bool),
+        halt_streak_limit=decode_optional(item.get("halt_streak_limit"), decode_int),
     )

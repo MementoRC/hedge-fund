@@ -79,6 +79,8 @@ def honesty(
     max_halt_streak: int = DEFAULT_MAX_HALT_STREAK,
 ) -> Honesty:
     """Count drops, rejects, close-outs, would-trip days and cycle outcomes."""
+    if max_halt_streak < 0:
+        raise ValueError(f"max_halt_streak must be >= 0, got {max_halt_streak}")
     reports, events = tuple(reports), tuple(events)
     unpriced: dict[str, set[str]] = {}
     for report in reports:
@@ -105,4 +107,5 @@ def honesty(
         outcomes=dict(sorted(Counter(report.outcome.value for report in reports).items())),
         max_halt_streak=streak,
         halt_streak_exceeded=streak > max_halt_streak,
+        halt_streak_limit=max_halt_streak,
     )

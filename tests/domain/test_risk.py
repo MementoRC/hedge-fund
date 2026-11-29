@@ -7,6 +7,9 @@ import pytest
 
 from hedge_fund.domain.risk import (
     BreakerState,
+    LatchPoint,
+    LatchState,
+    LatchStatus,
     NavHistory,
     NavPoint,
     RiskBreakdown,
@@ -51,3 +54,17 @@ def test_risk_types_are_frozen() -> None:
     ]:
         with pytest.raises(dataclasses.FrozenInstanceError):
             setattr(instance, field, 0.0)
+
+
+def test_latch_status_values() -> None:
+    assert [status.value for status in LatchStatus] == ["armed", "latched"]
+
+
+def test_latch_types_are_frozen() -> None:
+    point = LatchPoint(date=AS_OF, nav=100.0, is_flat=True)
+    state = LatchState(
+        status=LatchStatus.LATCHED, trip_date=AS_OF, flat_date=None, peak=100.0, rearm_date=None
+    )
+    for instance, field in [(point, "is_flat"), (state, "status")]:
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(instance, field, None)

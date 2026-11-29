@@ -38,7 +38,10 @@ class CycleOutcome(StrEnum):
     """How one cycle ended.
 
     ERROR and INTERRUPTED are partial reports of a cycle that raised (an ``Exception`` or a
-    ``KeyboardInterrupt``); every other outcome is a normal completion.
+    ``KeyboardInterrupt``); every other outcome is a normal completion. FLATTENED_BREAKER is
+    the drawdown latch closing the book (no planning, no approval). HALTED_COOLDOWN is a
+    latched book held for later: flat and cooling down, or a flatten deferred by the
+    submission window or open orders. Its ``HALTED_`` name counts it as a halt.
     """
 
     SUBMITTED = "submitted"
@@ -46,6 +49,8 @@ class CycleOutcome(StrEnum):
     REJECTED = "rejected"
     BLOCKED = "blocked"
     HALTED_PREFLIGHT = "halted-preflight"
+    FLATTENED_BREAKER = "flattened-breaker"
+    HALTED_COOLDOWN = "halted-cooldown"
     DRY_RUN = "dry-run"
     ERROR = "error"
     INTERRUPTED = "interrupted"

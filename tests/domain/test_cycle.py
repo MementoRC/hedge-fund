@@ -48,6 +48,8 @@ def test_outcome_values() -> None:
         "rejected",
         "blocked",
         "halted-preflight",
+        "flattened-breaker",
+        "halted-cooldown",
         "dry-run",
         "error",
         "interrupted",

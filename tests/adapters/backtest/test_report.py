@@ -144,6 +144,37 @@ def test_a_legacy_summary_reports_its_halt_streak_as_unknown(tmp_path: Path) -> 
     assert loaded.metrics.honesty.halt_streak_limit is None
 
 
+def test_the_round_trip_keeps_the_flatten_and_cooldown_counts(tmp_path: Path) -> None:
+    report = _report()
+    honesty = dataclasses.replace(report.metrics.honesty, flatten_count=2, cooldown_cycles=3)
+    report = dataclasses.replace(
+        report, metrics=dataclasses.replace(report.metrics, honesty=honesty)
+    )
+    path = save_backtest_report(tmp_path, report)
+    body = json.loads(path.read_text(encoding="utf-8"))
+    assert (
+        body["metrics"]["honesty"]["flatten_count"],
+        body["metrics"]["honesty"]["cooldown_cycles"],
+    ) == (2, 3)
+
+    [loaded] = load_backtest_reports(tmp_path).items
+
+    assert loaded == report
+
+
+def test_a_summary_from_before_the_flatten_reports_zero_flattens(tmp_path: Path) -> None:
+    good = save_backtest_report(tmp_path, _report())
+    body = json.loads(good.read_text(encoding="utf-8"))
+    for key in ("flatten_count", "cooldown_cycles"):
+        del body["metrics"]["honesty"][key]
+    good.unlink()
+    (tmp_path / "backtest" / "legacy.json").write_text(json.dumps(body), encoding="utf-8")
+
+    [loaded] = load_backtest_reports(tmp_path).items
+
+    assert (loaded.metrics.honesty.flatten_count, loaded.metrics.honesty.cooldown_cycles) == (0, 0)
+
+
 def test_a_truncated_summary_is_unreadable_and_the_good_one_still_loads(tmp_path: Path) -> None:
     good = save_backtest_report(tmp_path, _report())
     text = good.read_text(encoding="utf-8")
@@ -186,6 +217,8 @@ INT_FIELDS = [
     ("metrics", "honesty", "stopped_trading"),
     ("metrics", "honesty", "daily_breaker_days"),
     ("metrics", "honesty", "drawdown_breaker_days"),
+    ("metrics", "honesty", "flatten_count"),
+    ("metrics", "honesty", "cooldown_cycles"),
 ]
 
 

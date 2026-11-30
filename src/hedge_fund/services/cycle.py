@@ -409,12 +409,14 @@ def _flatten_or_cool_down(
 
     The flatten is the risk engine's own action: no planning, no LLM, no approval gate, so
     nothing can veto it (``run.verdict`` and ``run.decision`` stay unset). A dry run builds
-    the plan and stops (DRY_RUN). A closed submission window or orders an earlier cycle left
-    open hold it for the next cycle (HALTED_COOLDOWN). A REJECTED or ERROR leg raises
+    the plan and stops (DRY_RUN). A closed submission window (checked before any price is
+    fetched) or orders an earlier cycle left open hold it for the next cycle (HALTED_COOLDOWN). A REJECTED or ERROR leg raises
     FlattenError; a held name with no close within 7 days raises ValueError.
     """
     if not current.holdings:
         return CycleOutcome.HALTED_COOLDOWN
+    if not options.dry_run and _window_closed(run, options, now) is not None:
+        return CycleOutcome.HALTED_COOLDOWN  # before any price fetch: nothing to submit yet
     run.stage = "flatten"
     tickers = [holding.ticker for holding in current.holdings]
     prices = _held_prices(deps.prices, tickers, as_of=run.as_of)
@@ -426,9 +428,9 @@ def _flatten_or_cool_down(
     run.plan = plan
     if options.dry_run:
         return CycleOutcome.DRY_RUN
-    if _window_closed(run, options, now) is not None or _open_orders(deps, run, plan, now):
+    if _open_orders(deps, run, plan, now):
         return CycleOutcome.HALTED_COOLDOWN
-    # _window_closed/_open_orders move the stage; a failed leg reports "flatten"
+    # _open_orders moves the stage; a failed leg reports "flatten"
     run.stage = "flatten"
     execution = _execute(deps, run, plan)
     failed = [result for result in execution.results if result.status in _FLATTEN_FAILED]

@@ -1,33 +1,113 @@
-"""Circuit breakers over a NAV history: daily loss and drawdown at the latest point."""
+"""Circuit breakers: the daily loss at the latest NAV point and the drawdown latch."""
 
 from __future__ import annotations
 
 import itertools
 import math
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
+from datetime import date, timedelta
+from typing import cast
 
-from hedge_fund.domain.risk import BreakerState, NavHistory
+from hedge_fund.domain.risk import (
+    BreakerState,
+    LatchPoint,
+    LatchState,
+    LatchStatus,
+    NavHistory,
+    NavPoint,
+)
 
 
 @dataclass(frozen=True)
 class BreakerParams:
-    """Trip on a last daily return <= -daily_loss or a drawdown >= drawdown (fractions)."""
+    """Trip on a last daily return <= -daily_loss or a drawdown >= drawdown (fractions).
+
+    ``rearm_after_days`` is the cooldown in calendar days between snapshot dates, counted
+    from the first flat snapshot after a drawdown trip.
+    """
 
     daily_loss: float = 0.025
     drawdown: float = 0.08
+    rearm_after_days: int = 28
 
 
 DEFAULT_BREAKERS = BreakerParams()
 
 _TOLERANCE = 1e-9  # float rounding at an inclusive limit must not defeat the trip
 
+EMPTY_LATCH = LatchState(
+    status=LatchStatus.ARMED, trip_date=None, flat_date=None, peak=None, rearm_date=None
+)
 
-def check_breakers(nav: NavHistory, *, params: BreakerParams = DEFAULT_BREAKERS) -> BreakerState:
-    """Measure both breakers at the latest NAV point; thresholds are inclusive.
 
-    ``daily_loss`` is ``nav_t / nav_{t-1} - 1`` (0 with fewer than two points) and
-    ``drawdown`` is ``1 - nav_t / max(nav)`` (0 for an empty history). Raises ValueError on
-    invalid params or a malformed history.
+def drawdown_reached(drawdown: float, params: BreakerParams) -> bool:
+    """``drawdown`` is at or past ``params.drawdown`` (inclusive, within the float tolerance)."""
+    return drawdown >= params.drawdown - _TOLERANCE
+
+
+def drawdown_latch(
+    points: Sequence[LatchPoint], *, params: BreakerParams = DEFAULT_BREAKERS
+) -> LatchState:
+    """The latch after replaying ``points``: ``latch_history``'s last state, or EMPTY_LATCH."""
+    states = latch_history(points, params=params)
+    return states[-1] if states else EMPTY_LATCH
+
+
+def latch_history(
+    points: Sequence[LatchPoint], *, params: BreakerParams = DEFAULT_BREAKERS
+) -> tuple[LatchState, ...]:
+    """The drawdown latch after each of ``points`` (dates strictly ascending), in order.
+
+    The replay starts ARMED with the peak at the first NAV. ARMED: the peak follows new highs,
+    and a drawdown from it that reaches ``params.drawdown`` (inclusive) goes LATCHED on that
+    date, clearing ``flat_date``. LATCHED: the first flat point dated strictly after the trip
+    sets ``flat_date`` (the trip point's own flatness is ignored); NAV recoveries are ignored
+    and no new trip can happen. With ``flat_date`` set, the first point dated on or after
+    ``flat_date + rearm_after_days`` re-arms, re-basing the peak to its NAV. A trip with no
+    later flat point stays LATCHED. Raises ValueError on invalid params or a malformed series
+    (a NAV that is not finite and > 0, or dates not strictly ascending).
+    """
+    validate_breakers(params)
+    validate_nav(tuple(NavPoint(date=point.date, nav=point.nav) for point in points))
+    states: list[LatchState] = []
+    state = EMPTY_LATCH
+    for point in points:
+        state = _step(state, point, params)
+        states.append(state)
+    return tuple(states)
+
+
+def _step(state: LatchState, point: LatchPoint, params: BreakerParams) -> LatchState:
+    """One point of the replay."""
+    if state.status is LatchStatus.ARMED:
+        peak = point.nav if state.peak is None else max(state.peak, point.nav)
+        if drawdown_reached(1 - point.nav / peak, params):
+            return replace(
+                state, status=LatchStatus.LATCHED, trip_date=point.date, flat_date=None, peak=peak
+            )
+        return replace(state, peak=peak)
+    if state.flat_date is None:
+        tripped = cast(date, state.trip_date)  # always set while LATCHED
+        if point.is_flat and point.date > tripped:
+            return replace(state, flat_date=point.date)
+        return state
+    if point.date >= state.flat_date + timedelta(days=params.rearm_after_days):
+        return replace(state, status=LatchStatus.ARMED, peak=point.nav, rearm_date=point.date)
+    return state
+
+
+def check_breakers(
+    nav: NavHistory, latch: LatchState, *, params: BreakerParams = DEFAULT_BREAKERS
+) -> BreakerState:
+    """Both breakers at the latest NAV point.
+
+    ``daily_loss`` is ``nav_t / nav_{t-1} - 1`` (0 with fewer than two points), tripped at or
+    below ``-params.daily_loss``. The drawdown is the latch's: ``drawdown`` is
+    ``1 - nav_t / latch.peak`` and ``drawdown_tripped`` is True while the latch is LATCHED.
+    ``latch`` must be ``drawdown_latch`` over the same snapshots as ``nav``. An empty history
+    trips nothing. Raises ValueError on invalid params, a malformed history, or a non-empty
+    history with a latch that has no peak.
     """
     validate_breakers(params)
     validate_nav(nav)
@@ -35,15 +115,21 @@ def check_breakers(nav: NavHistory, *, params: BreakerParams = DEFAULT_BREAKERS)
         return BreakerState(
             daily_loss=0.0, drawdown=0.0, daily_tripped=False, drawdown_tripped=False
         )
+    if latch.peak is None:
+        raise ValueError("the latch has no peak: it was replayed over no points")
     last = nav[-1].nav
     daily = last / nav[-2].nav - 1 if len(nav) > 1 else 0.0
-    drawdown = 1 - last / max(point.nav for point in nav)
     return BreakerState(
         daily_loss=daily,
-        drawdown=drawdown,
-        daily_tripped=daily <= -params.daily_loss + _TOLERANCE,
-        drawdown_tripped=drawdown >= params.drawdown - _TOLERANCE,
+        drawdown=1 - last / latch.peak,
+        daily_tripped=daily_tripped(daily, params),
+        drawdown_tripped=latch.status is LatchStatus.LATCHED,
     )
+
+
+def daily_tripped(daily: float, params: BreakerParams) -> bool:
+    """A daily return at or below ``-params.daily_loss`` (inclusive, within the tolerance)."""
+    return daily <= -params.daily_loss + _TOLERANCE
 
 
 def validate_breakers(params: BreakerParams) -> None:
@@ -61,6 +147,9 @@ def validate_breakers(params: BreakerParams) -> None:
         value = getattr(params, name)
         if not 0 < value < 1:
             raise ValueError(f"{name} must satisfy 0 < {name} < 1, got {value!r}")
+    days = params.rearm_after_days
+    if isinstance(days, bool) or not isinstance(days, int) or days < 1:
+        raise ValueError(f"rearm_after_days must be an int >= 1, got {days!r}")
 
 
 def validate_nav(nav: NavHistory) -> None:

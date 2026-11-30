@@ -332,6 +332,11 @@ def test_halt_streak_line_never_shows_an_unknown_streak_as_zero() -> None:
     assert cli._halt_streak_line(known) == "halt streak 3 of limit 2 (exceeds limit)"
 
 
+def test_the_honesty_lines_count_flattens_and_cooldown_cycles() -> None:
+    honesty = dataclasses.replace(_report().metrics.honesty, flatten_count=1, cooldown_cycles=2)
+    assert "breaker flattens 1, cooldown cycles 2" in cli._honesty_lines(honesty)
+
+
 @pytest.fixture
 def stubbed(monkeypatch: pytest.MonkeyPatch) -> list[BacktestDeps]:
     seen: list[BacktestDeps] = []

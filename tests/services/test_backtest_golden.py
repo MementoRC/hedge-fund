@@ -52,7 +52,7 @@ GOLDEN_TRADED_NOTIONAL = 149744.7725931205
 GOLDEN_SLIPPAGE = 74.8723729085
 GOLDEN_BORROW = 37.42985621620548
 GOLDEN_STORE_DIGEST = "c0ec0000e6bfd250b38fb8b17cd1e781fd313e23ec6c506c0f23d7ad98e7a3e6"
-GOLDEN_RUN_ID = "2024-01-10_2024-03-08_c436df543edd"
+GOLDEN_RUN_ID = "2024-01-10_2024-03-08_4cfd3bbecb20"
 GOLDEN_FIRST_ORDERS = {
     "AE1": ("sell_short", 20),
     "AE2": ("sell_short", 56),
@@ -338,15 +338,20 @@ def test_golden_nav_orders_positions_and_metrics(api: Replay) -> None:
     assert metrics.costs.borrow == pytest.approx(GOLDEN_BORROW, rel=1e-9)
 
 
-def test_a_planted_crash_halts_that_cycle_before_planning(halted: Replay) -> None:
+def test_a_planted_crash_flattens_the_book_before_planning(halted: Replay) -> None:
     assert [c.outcome for c in halted.cycles] == [
         CycleOutcome.SUBMITTED,
-        CycleOutcome.HALTED_PREFLIGHT,
+        CycleOutcome.FLATTENED_BREAKER,
     ]
-    assert halted.cycles[1].plan is None
-    honesty = halted.report.metrics.honesty
-    assert dict(honesty.outcomes) == {
+    second = halted.cycles[1]
+    assert (second.verdict, second.decision, second.shortlist) == (None, None, None)
+    assert second.account is not None
+    assert second.plan is not None
+    held = {h.ticker: h.shares for h in second.account.holdings}
+    assert {o.ticker: o.shares for o in second.plan.orders} == {t: abs(n) for t, n in held.items()}
+    assert dict(halted.report.metrics.honesty.outcomes) == {
         CycleOutcome.SUBMITTED.value: 1,
-        CycleOutcome.HALTED_PREFLIGHT.value: 1,
+        CycleOutcome.FLATTENED_BREAKER.value: 1,
     }
-    assert honesty.daily_breaker_days == 1
+    assert halted.report.metrics.honesty.daily_breaker_days == 1
+    assert halted.report.metrics.honesty.flatten_count == 1

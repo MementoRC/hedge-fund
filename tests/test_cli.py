@@ -316,6 +316,22 @@ def test_the_summary_names_the_verdict(
     assert line in _invoke().stdout.splitlines()
 
 
+@pytest.mark.parametrize(
+    ("outcome", "line"),
+    [
+        pytest.param(
+            CycleOutcome.FLATTENED_BREAKER, "verdict: halted, flattened (breaker)", id="flatten"
+        ),
+        pytest.param(CycleOutcome.HALTED_COOLDOWN, "verdict: halted, cooling down", id="cooldown"),
+    ],
+)
+def test_the_summary_names_a_breaker_cycle_as_halted(
+    monkeypatch: pytest.MonkeyPatch, outcome: CycleOutcome, line: str
+) -> None:
+    _canned(monkeypatch, dataclasses.replace(BASE, outcome=outcome))  # verdict is None
+    assert line in _invoke().stdout.splitlines()
+
+
 def test_a_budget_prints_the_plan_and_the_spend(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

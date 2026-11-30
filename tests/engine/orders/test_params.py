@@ -39,6 +39,7 @@ def test_package_exports() -> None:
     assert orders.__all__ == [
         "DEFAULT_ORDERS",
         "OrderParams",
+        "flatten_orders",
         "generate_orders",
         "order_prices",
         "validate_order_params",

@@ -96,7 +96,7 @@ from hedge_fund.domain.backtest import (
     SimCosts,
 )
 from hedge_fund.domain.cost import BudgetPlan, Spend
-from hedge_fund.domain.cycle import CycleOptions, CycleReport
+from hedge_fund.domain.cycle import CycleOptions, CycleOutcome, CycleReport
 from hedge_fund.domain.demo import DemoMarker
 from hedge_fund.domain.execution import SubmitStatus
 from hedge_fund.domain.ledger import Fill, MarkedLot, SettlementReport, SettleOutcome
@@ -160,6 +160,10 @@ _VERIFY_EXIT: Mapping[VerifyOutcome, int] = {
     VerifyOutcome.FAILED: 1,
 }
 _OVER_BUDGET: Mapping[bool | None, str] = {None: "n/a", True: "yes", False: "no"}
+_BREAKER_VERDICTS: Mapping[CycleOutcome, str] = {
+    CycleOutcome.FLATTENED_BREAKER: "halted, flattened (breaker)",
+    CycleOutcome.HALTED_COOLDOWN: "halted, cooling down",
+}
 
 app = typer.Typer(add_completion=False)
 backtest_app = typer.Typer(add_completion=False, help="Offline backtest of the quant core.")
@@ -860,10 +864,11 @@ def _honesty_lines(honesty: Honesty) -> list[str]:
         f"fundamentals unresolved {honesty.fundamentals_unresolved}, "
         f"flagged excluded {honesty.flagged_excluded}, stopped trading {honesty.stopped_trading}",
         f"rejects: {_counts(honesty.rejects)}",
-        f"breaker days would trip: daily {honesty.daily_breaker_days}, "
-        f"drawdown {honesty.drawdown_breaker_days}",
+        f"breaker days: daily would trip {honesty.daily_breaker_days}, "
+        f"drawdown latched {honesty.drawdown_breaker_days}",
         f"cycle outcomes: {_counts(honesty.outcomes)}",
         _halt_streak_line(honesty),
+        f"breaker flattens {honesty.flatten_count}, cooldown cycles {honesty.cooldown_cycles}",
     ]
 
 
@@ -918,7 +923,10 @@ def _summary(report: CycleReport, runs: Path) -> str:
     if report.shortlist is not None:
         lines.append(f"shortlist: {len(report.shortlist.candidates)} candidates")
     lines += _research_lines(report)
-    if report.verdict is not None:
+    breaker = _BREAKER_VERDICTS.get(report.outcome)
+    if breaker is not None:  # the latch's own action: no verdict was computed
+        lines.append(f"verdict: {breaker}")
+    elif report.verdict is not None:
         lines.append(f"verdict: {_verdict_line(report.verdict)}")
     if report.plan is not None:
         lines.append(f"orders: {len(report.plan.orders)}")

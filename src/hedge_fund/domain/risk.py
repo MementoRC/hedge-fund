@@ -1,10 +1,11 @@
-"""Risk engine types: NAV history, limit violations, risk breakdown and the veto verdict."""
+"""Risk engine types: NAV history, the drawdown latch, limit violations, risk breakdown and the veto verdict."""
 
 from __future__ import annotations
 
 import datetime
 from collections.abc import Mapping
 from dataclasses import dataclass
+from enum import StrEnum
 
 
 @dataclass(frozen=True)
@@ -17,6 +18,39 @@ class NavPoint:
 
 NavHistory = tuple[NavPoint, ...]
 """Ascending unique dates with ``nav > 0``; checked by ``engine.risk.breakers.validate_nav``."""
+
+
+class LatchStatus(StrEnum):
+    """The drawdown latch: ARMED trades normally; LATCHED flattens, then cools down."""
+
+    ARMED = "armed"
+    LATCHED = "latched"
+
+
+@dataclass(frozen=True)
+class LatchPoint:
+    """One dated NAV for the drawdown latch; ``is_flat`` is True when the book holds nothing."""
+
+    date: datetime.date
+    nav: float
+    is_flat: bool
+
+
+@dataclass(frozen=True)
+class LatchState:
+    """The drawdown latch after a replay of LatchPoints (``engine.risk.breakers``).
+
+    ``peak`` is the peak since the last re-arm (None only for an empty replay). ``trip_date``
+    and ``flat_date`` belong to the latest trip: the trip date, and the first flat point
+    strictly after it (None until there is one). ``rearm_date`` is the latest re-arm (None
+    before the first). While LATCHED, ``trip_date`` is always set.
+    """
+
+    status: LatchStatus
+    trip_date: datetime.date | None
+    flat_date: datetime.date | None
+    peak: float | None
+    rearm_date: datetime.date | None
 
 
 @dataclass(frozen=True)
@@ -54,7 +88,11 @@ class RiskBreakdown:
 
 @dataclass(frozen=True)
 class BreakerState:
-    """Circuit breakers at the latest NAV point; ``daily_loss`` is the signed last return."""
+    """Circuit breakers at the latest NAV point; ``daily_loss`` is the signed last return.
+
+    ``drawdown`` is measured from the drawdown latch's peak (the peak since its last re-arm),
+    and ``drawdown_tripped`` is True while the latch is LATCHED.
+    """
 
     daily_loss: float
     drawdown: float

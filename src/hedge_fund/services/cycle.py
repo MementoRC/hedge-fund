@@ -7,7 +7,7 @@ ERROR / INTERRUPTED report naming the failed stage, then re-raises.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
@@ -17,17 +17,17 @@ from hedge_fund.domain.account import AccountSnapshot
 from hedge_fund.domain.approval import ApprovalDecision, ApprovalStatus
 from hedge_fund.domain.cost import BudgetPlan, PriceTable, Spend
 from hedge_fund.domain.cycle import CycleOptions, CycleOutcome, CycleReport
-from hedge_fund.domain.execution import ExecutionReport
+from hedge_fund.domain.execution import ExecutionReport, SubmitStatus
 from hedge_fund.domain.fundamentals import FundamentalsSnapshot
 from hedge_fund.domain.ledger import SubmittedOrder
 from hedge_fund.domain.macro import MACRO_SERIES, RATE_SERIES, RISKOFF_SERIES
 from hedge_fund.domain.orders import OrderPlan
 from hedge_fund.domain.portfolio import TargetPortfolio
 from hedge_fund.domain.research import ResearchResult
-from hedge_fund.domain.risk import NavHistory, RiskVerdict
+from hedge_fund.domain.risk import LatchState, LatchStatus, NavHistory, RiskVerdict
 from hedge_fund.domain.shortlist import Shortlist
 from hedge_fund.domain.snapshot import PriceSnapshot
-from hedge_fund.engine.account import nav_history
+from hedge_fund.engine.account import latch_points, nav_history
 from hedge_fund.engine.cost import check_budget, estimate, history_costs, spend
 from hedge_fund.engine.cost import plan as plan_budget
 from hedge_fund.engine.dates import previous_weekday
@@ -45,13 +45,24 @@ from hedge_fund.engine.factors.score import score
 from hedge_fund.engine.ledger.deadline import fill_deadline
 from hedge_fund.engine.ledger.open_order import is_open
 from hedge_fund.engine.ledger.submitted import submitted_orders
-from hedge_fund.engine.orders import DEFAULT_ORDERS, OrderParams, generate_orders, order_prices
+from hedge_fund.engine.orders import (
+    DEFAULT_ORDERS,
+    OrderParams,
+    flatten_orders,
+    generate_orders,
+    order_prices,
+)
 from hedge_fund.engine.portfolio.alpha import DEFAULT_ALPHA, AlphaParams
 from hedge_fund.engine.portfolio.correlation import DEFAULT_CORRELATION, CorrelationParams
 from hedge_fund.engine.portfolio.optimize import DEFAULT_OPTIMIZE, OptimizeParams
 from hedge_fund.engine.portfolio.risk_model import DEFAULT_RISK, RiskParams
 from hedge_fund.engine.research.conviction import DEFAULT_CONVICTION, ConvictionParams
-from hedge_fund.engine.risk.breakers import DEFAULT_BREAKERS, BreakerParams, check_breakers
+from hedge_fund.engine.risk.breakers import (
+    DEFAULT_BREAKERS,
+    BreakerParams,
+    check_breakers,
+    drawdown_latch,
+)
 from hedge_fund.engine.risk.limits import DEFAULT_LIMITS, RiskLimits
 from hedge_fund.engine.shortlist.select import DEFAULT_SHORTLIST, ShortlistParams, shortlist
 from hedge_fund.ports.account import SnapshotStore
@@ -84,6 +95,7 @@ _NOT_APPROVED: Mapping[ApprovalStatus, CycleOutcome] = {
     ApprovalStatus.NOTHING_TO_DO: CycleOutcome.NOTHING_TO_DO,
     ApprovalStatus.REJECTED: CycleOutcome.REJECTED,
 }
+_FLATTEN_FAILED = frozenset({SubmitStatus.REJECTED, SubmitStatus.ERROR})
 
 
 class ReportSaveError(Exception):
@@ -103,6 +115,10 @@ class SubmissionWindowError(RuntimeError):
 
 class PendingOrdersError(RuntimeError):
     """Outside dry-run, orders an earlier cycle submitted are still open at the broker."""
+
+
+class FlattenError(RuntimeError):
+    """A breaker flatten leg came back REJECTED or ERROR; the next cycle retries the flatten."""
 
 
 @dataclass(frozen=True)
@@ -252,6 +268,10 @@ def _cycle(
     A budget that fits no name (7c) ends the cycle NOTHING_TO_DO after the shortlist: no
     portfolio, no orders, no approval, no broker write. A dry run ends before the approval
     and the open-orders check (no ``order_status`` lookup).
+
+    A LATCHED drawdown latch replaces steps 4-12: a book that is not flat is flattened
+    (FLATTENED_BREAKER), a flat one cools down (HALTED_COOLDOWN). The daily-loss breaker
+    halts (HALTED_PREFLIGHT) only while ARMED.
     """
     _check_live(run.as_of, today)
     _check_not_a_moving_read(run.as_of, today, run.started_at)
@@ -264,12 +284,17 @@ def _cycle(
     if not options.dry_run:
         deps.snapshot_store.save(current)
     run.stage = "nav"
-    nav = nav_history((*deps.snapshot_store.snapshots(), current), as_of=run.as_of)
+    snapshots = (*deps.snapshot_store.snapshots(), current)
+    nav = nav_history(snapshots, as_of=run.as_of)
+    points = latch_points(snapshots, as_of=run.as_of)
     run.stage = "preflight"
-    state = check_breakers(nav, params=deps.params.breakers)
-    if state.daily_tripped or state.drawdown_tripped:
+    latch = drawdown_latch(points, params=deps.params.breakers)
+    state = check_breakers(nav, latch, params=deps.params.breakers)
+    if latch.status is LatchStatus.LATCHED:
+        return _flatten_or_cool_down(deps, run, current, options=options, now=now)
+    if state.daily_tripped:
         return CycleOutcome.HALTED_PREFLIGHT
-    planned = _plan(deps, run, current, nav, today=today, options=options, data=data)
+    planned = _plan(deps, run, current, nav, latch, today=today, options=options, data=data)
     if planned is None:
         return CycleOutcome.NOTHING_TO_DO
     verdict, plan = planned
@@ -283,6 +308,7 @@ def _plan(
     run: _Run,
     current: AccountSnapshot,
     nav: NavHistory,
+    latch: LatchState,
     *,
     today: date,
     options: CycleOptions,
@@ -325,6 +351,7 @@ def _plan(
         snapshot,
         benchmark,
         nav=nav,
+        latch=latch,
         limits=params.limits,
         breakers=params.breakers,
         risk=params.risk,
@@ -366,27 +393,88 @@ def _approve_and_execute(
         return _NOT_APPROVED[decision.status]
     _check_window(run, options, now)  # a human may have answered after 09:25 ET
     run.stage = "execution"
+    _execute(deps, run, plan)
+    return CycleOutcome.SUBMITTED
+
+
+def _flatten_or_cool_down(
+    deps: CycleDeps,
+    run: _Run,
+    current: AccountSnapshot,
+    *,
+    options: CycleOptions,
+    now: Callable[[], datetime],
+) -> CycleOutcome:
+    """The drawdown latch is LATCHED: close a book that is not flat, else cool down.
+
+    The flatten is the risk engine's own action: no planning, no LLM, no approval gate, so
+    nothing can veto it (``run.verdict`` and ``run.decision`` stay unset). A dry run builds
+    the plan and stops (DRY_RUN). A closed submission window (checked before any price is
+    fetched) or orders an earlier cycle left open hold it for the next cycle (HALTED_COOLDOWN). A REJECTED or ERROR leg raises
+    FlattenError; a held name with no close within 7 days raises ValueError.
+    """
+    if not current.holdings:
+        return CycleOutcome.HALTED_COOLDOWN
+    if not options.dry_run and _window_closed(run, options, now) is not None:
+        return CycleOutcome.HALTED_COOLDOWN  # before any price fetch: nothing to submit yet
+    run.stage = "flatten"
+    tickers = [holding.ticker for holding in current.holdings]
+    prices = _held_prices(deps.prices, tickers, as_of=run.as_of)
+    run.order_prices = prices
+    orders = flatten_orders(current.holdings, {t: price for t, (price, _) in prices.items()})
+    plan = OrderPlan(
+        as_of=run.as_of, orders=tuple(orders), skipped={}, residual_weight={}, blocked=None
+    )
+    run.plan = plan
+    if options.dry_run:
+        return CycleOutcome.DRY_RUN
+    if _open_orders(deps, run, plan, now):
+        return CycleOutcome.HALTED_COOLDOWN
+    # _open_orders moves the stage; a failed leg reports "flatten"
+    run.stage = "flatten"
+    execution = _execute(deps, run, plan)
+    failed = [result for result in execution.results if result.status in _FLATTEN_FAILED]
+    if failed:
+        listed = ", ".join(
+            f"{r.request.client_order_id} ({r.status.value}: {r.reason})" for r in failed
+        )
+        raise FlattenError(f"{len(failed)} flatten order(s) failed: {listed}")
+    return CycleOutcome.FLATTENED_BREAKER
+
+
+def _execute(deps: CycleDeps, run: _Run, plan: OrderPlan) -> ExecutionReport:
+    """``execute_plan`` into ``run.execution``; if it raises, the run records the plan's ids."""
     try:
-        run.execution = execute_plan(plan, deps.broker)
+        execution = execute_plan(plan, deps.broker)
     except BaseException:
         run.execution_interrupted = True
         run.planned_client_order_ids = _planned_ids(plan)
         raise
-    return CycleOutcome.SUBMITTED
+    run.execution = execution
+    return execution
 
 
 def _check_window(run: _Run, options: CycleOptions, now: Callable[[], datetime]) -> None:
     """Decision 7: refuse, with a fresh ``now()``, inside the weekday session window."""
-    if options.any_time:
-        return
-    run.stage = "submission_window"
-    at = now()
-    if in_session_window(at):
+    at = _window_closed(run, options, now)
+    if at is not None:
         raise SubmissionWindowError(
             f"{at.astimezone(MARKET_TZ):%a %Y-%m-%d %H:%M} ET is inside the weekday session "
             f"window {SESSION_START:%H:%M}-{SESSION_END:%H:%M} ET: opg orders must be "
             "submitted before 09:25 ET or after the close"
         )
+
+
+def _window_closed(
+    run: _Run, options: CycleOptions, now: Callable[[], datetime]
+) -> datetime | None:
+    """The fresh ``now()`` when it is inside the weekday session window (submission is
+    closed), else None; with ``any_time``, None without reading the clock."""
+    if options.any_time:
+        return None
+    run.stage = "submission_window"
+    at = now()
+    return at if in_session_window(at) else None
 
 
 def _check_pending(
@@ -395,22 +483,8 @@ def _check_pending(
     """Refuse while an earlier cycle's orders may still fill: opg orders queued for another
     ``as_of`` are invisible to the account read, so this cycle would size against flat
     holdings and double the book past what the risk veto approved.
-
-    Looks up, at the broker, the ids of earlier non-dry-run reports whose fill deadline is
-    still ahead, leaving out this plan's own ids (a re-run of the same ``as_of`` keeps the
-    broker's DUPLICATE path). ``now`` is read only when such reports exist.
     """
-    run.stage = "pending_orders"
-    reports = [r for r in deps.report_store.load_all().reports if not r.dry_run]
-    if not reports:
-        return
-    at = now()
-    live = [report for report in reports if fill_deadline(report.started_at) > at]
-    orders, _ = submitted_orders(live)
-    own = set(_planned_ids(plan))
-    still_open = [
-        orders[cid] for cid in sorted(orders.keys() - own) if _is_open(deps.broker, orders[cid], at)
-    ]
+    still_open = _open_orders(deps, run, plan, now)
     if still_open:
         listed = ", ".join(
             f"{order.request.client_order_id} (as_of {order.cycle_as_of})" for order in still_open
@@ -419,6 +493,28 @@ def _check_pending(
             f"{len(still_open)} order(s) from an earlier cycle are still open at the broker: "
             f"{listed}; settle or wait for the open before running another cycle"
         )
+
+
+def _open_orders(
+    deps: CycleDeps, run: _Run, plan: OrderPlan, now: Callable[[], datetime]
+) -> list[SubmittedOrder]:
+    """Earlier cycles' orders still open at the broker, by client_order_id.
+
+    Looks up, at the broker, the ids of earlier non-dry-run reports whose fill deadline is
+    still ahead, leaving out this plan's own ids (a re-run of the same ``as_of`` keeps the
+    broker's DUPLICATE path). ``now`` is read only when such reports exist.
+    """
+    run.stage = "pending_orders"
+    reports = [r for r in deps.report_store.load_all().reports if not r.dry_run]
+    if not reports:
+        return []
+    at = now()
+    live = [report for report in reports if fill_deadline(report.started_at) > at]
+    orders, _ = submitted_orders(live)
+    own = set(_planned_ids(plan))
+    return [
+        orders[cid] for cid in sorted(orders.keys() - own) if _is_open(deps.broker, orders[cid], at)
+    ]
 
 
 def _is_open(broker: Broker, order: SubmittedOrder, now: datetime) -> bool:
@@ -636,6 +732,15 @@ def _order_prices(
         fetched = provider.closes(missing, as_of - timedelta(days=HELD_PRICE_DAYS), as_of)
         closes = pd.concat([closes, fetched], axis=1)
     return order_prices(closes, needed, as_of=as_of)
+
+
+def _held_prices(
+    provider: DataProvider, tickers: Sequence[str], *, as_of: date
+) -> dict[str, tuple[float, date]]:
+    """A price for every held name, from closes over the last ``HELD_PRICE_DAYS`` calendar
+    days; ``order_prices`` raises ValueError for one with no close within 7 days."""
+    closes = provider.closes(tickers, as_of - timedelta(days=HELD_PRICE_DAYS), as_of)
+    return order_prices(closes, tickers, as_of=as_of)
 
 
 def _check_not_a_moving_read(as_of: date, today: date, started_at: datetime) -> None:

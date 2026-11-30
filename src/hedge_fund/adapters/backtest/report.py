@@ -112,4 +112,6 @@ def _honesty(item: Mapping[str, Any]) -> Honesty:
         max_halt_streak=decode_optional(item.get("max_halt_streak"), decode_int),
         halt_streak_exceeded=decode_optional(item.get("halt_streak_exceeded"), decode_bool),
         halt_streak_limit=decode_optional(item.get("halt_streak_limit"), decode_int),
+        flatten_count=decode_int(item.get("flatten_count", 0)),
+        cooldown_cycles=decode_int(item.get("cooldown_cycles", 0)),
     )

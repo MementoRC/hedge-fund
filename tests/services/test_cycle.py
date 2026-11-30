@@ -1252,3 +1252,42 @@ def test_a_plan_that_would_submit_nothing_is_not_checked(
         world.researcher = changes["researcher"]
     assert _run(world, now=Clock(MORNING)).outcome is outcome
     assert world.broker.looked_up == []
+
+
+# --- submission predicates: what the raising checks test, without raising ------------------
+
+
+def _bare_run() -> Any:
+    return cycle._Run(as_of=AS_OF, started_at=EVENING, dry_run=False)
+
+
+def test_the_window_predicate_returns_the_instant_inside_the_window() -> None:
+    run = _bare_run()
+    assert cycle._window_closed(run, CycleOptions(), Clock(SESSION)) == SESSION
+    assert run.stage == "submission_window"
+    assert cycle._window_closed(run, CycleOptions(), Clock(EVENING)) is None
+
+
+def test_the_window_predicate_reads_no_clock_with_any_time() -> None:
+    run, clock = _bare_run(), Clock(SESSION)
+    assert cycle._window_closed(run, CycleOptions(any_time=True), clock) is None
+    assert (clock.calls, run.stage) == (0, "inputs")
+
+
+def test_the_pending_predicate_lists_open_earlier_orders_without_raising() -> None:
+    world = World()
+    ids = _earlier_cycle(world)
+    _open_at_broker(world, ids)
+    run = _bare_run()
+    still_open = cycle._open_orders(
+        world.deps, run, OrderPlan(AS_OF, (), {}, {}, None), Clock(MORNING)
+    )
+    assert sorted(order.request.client_order_id for order in still_open) == sorted(ids)
+    assert run.stage == "pending_orders"
+
+
+def test_the_pending_predicate_is_empty_without_earlier_reports() -> None:
+    clock = Clock(MORNING)
+    plan = OrderPlan(AS_OF, (), {}, {}, None)
+    assert cycle._open_orders(World().deps, _bare_run(), plan, clock) == []
+    assert clock.calls == 0

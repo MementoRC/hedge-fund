@@ -385,16 +385,25 @@ def _approve_and_execute(
 
 def _check_window(run: _Run, options: CycleOptions, now: Callable[[], datetime]) -> None:
     """Decision 7: refuse, with a fresh ``now()``, inside the weekday session window."""
-    if options.any_time:
-        return
-    run.stage = "submission_window"
-    at = now()
-    if in_session_window(at):
+    at = _window_closed(run, options, now)
+    if at is not None:
         raise SubmissionWindowError(
             f"{at.astimezone(MARKET_TZ):%a %Y-%m-%d %H:%M} ET is inside the weekday session "
             f"window {SESSION_START:%H:%M}-{SESSION_END:%H:%M} ET: opg orders must be "
             "submitted before 09:25 ET or after the close"
         )
+
+
+def _window_closed(
+    run: _Run, options: CycleOptions, now: Callable[[], datetime]
+) -> datetime | None:
+    """The fresh ``now()`` when it is inside the weekday session window (submission is
+    closed), else None; with ``any_time``, None without reading the clock."""
+    if options.any_time:
+        return None
+    run.stage = "submission_window"
+    at = now()
+    return at if in_session_window(at) else None
 
 
 def _check_pending(
@@ -403,22 +412,8 @@ def _check_pending(
     """Refuse while an earlier cycle's orders may still fill: opg orders queued for another
     ``as_of`` are invisible to the account read, so this cycle would size against flat
     holdings and double the book past what the risk veto approved.
-
-    Looks up, at the broker, the ids of earlier non-dry-run reports whose fill deadline is
-    still ahead, leaving out this plan's own ids (a re-run of the same ``as_of`` keeps the
-    broker's DUPLICATE path). ``now`` is read only when such reports exist.
     """
-    run.stage = "pending_orders"
-    reports = [r for r in deps.report_store.load_all().reports if not r.dry_run]
-    if not reports:
-        return
-    at = now()
-    live = [report for report in reports if fill_deadline(report.started_at) > at]
-    orders, _ = submitted_orders(live)
-    own = set(_planned_ids(plan))
-    still_open = [
-        orders[cid] for cid in sorted(orders.keys() - own) if _is_open(deps.broker, orders[cid], at)
-    ]
+    still_open = _open_orders(deps, run, plan, now)
     if still_open:
         listed = ", ".join(
             f"{order.request.client_order_id} (as_of {order.cycle_as_of})" for order in still_open
@@ -427,6 +422,28 @@ def _check_pending(
             f"{len(still_open)} order(s) from an earlier cycle are still open at the broker: "
             f"{listed}; settle or wait for the open before running another cycle"
         )
+
+
+def _open_orders(
+    deps: CycleDeps, run: _Run, plan: OrderPlan, now: Callable[[], datetime]
+) -> list[SubmittedOrder]:
+    """Earlier cycles' orders still open at the broker, by client_order_id.
+
+    Looks up, at the broker, the ids of earlier non-dry-run reports whose fill deadline is
+    still ahead, leaving out this plan's own ids (a re-run of the same ``as_of`` keeps the
+    broker's DUPLICATE path). ``now`` is read only when such reports exist.
+    """
+    run.stage = "pending_orders"
+    reports = [r for r in deps.report_store.load_all().reports if not r.dry_run]
+    if not reports:
+        return []
+    at = now()
+    live = [report for report in reports if fill_deadline(report.started_at) > at]
+    orders, _ = submitted_orders(live)
+    own = set(_planned_ids(plan))
+    return [
+        orders[cid] for cid in sorted(orders.keys() - own) if _is_open(deps.broker, orders[cid], at)
+    ]
 
 
 def _is_open(broker: Broker, order: SubmittedOrder, now: datetime) -> bool:

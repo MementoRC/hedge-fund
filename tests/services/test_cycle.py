@@ -272,6 +272,11 @@ def test_a_rearmed_latch_passes_the_preflight() -> None:
     world = World(snapshot_store=_rearmed_store())
     report = _run(world, options=DRY)
     assert report.outcome is CycleOutcome.DRY_RUN
+    assert report.verdict is not None
+    assert report.verdict.halt is False  # not BLOCKED_HALT against the all-time peak
+    assert report.verdict.breakers.drawdown == 0.0
+    assert report.plan is not None
+    assert report.plan.blocked is None
 
 
 # --- the drawdown latch: flatten and cooldown ---------------------------------------------

@@ -24,7 +24,7 @@ from hedge_fund.domain.macro import MACRO_SERIES, RATE_SERIES, RISKOFF_SERIES
 from hedge_fund.domain.orders import OrderPlan
 from hedge_fund.domain.portfolio import TargetPortfolio
 from hedge_fund.domain.research import ResearchResult
-from hedge_fund.domain.risk import LatchStatus, NavHistory, RiskVerdict
+from hedge_fund.domain.risk import LatchState, LatchStatus, NavHistory, RiskVerdict
 from hedge_fund.domain.shortlist import Shortlist
 from hedge_fund.domain.snapshot import PriceSnapshot
 from hedge_fund.engine.account import latch_points, nav_history
@@ -294,7 +294,7 @@ def _cycle(
         return _flatten_or_cool_down(deps, run, current, options=options, now=now)
     if state.daily_tripped:
         return CycleOutcome.HALTED_PREFLIGHT
-    planned = _plan(deps, run, current, nav, today=today, options=options, data=data)
+    planned = _plan(deps, run, current, nav, latch, today=today, options=options, data=data)
     if planned is None:
         return CycleOutcome.NOTHING_TO_DO
     verdict, plan = planned
@@ -308,6 +308,7 @@ def _plan(
     run: _Run,
     current: AccountSnapshot,
     nav: NavHistory,
+    latch: LatchState,
     *,
     today: date,
     options: CycleOptions,
@@ -350,6 +351,7 @@ def _plan(
         snapshot,
         benchmark,
         nav=nav,
+        latch=latch,
         limits=params.limits,
         breakers=params.breakers,
         risk=params.risk,

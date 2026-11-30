@@ -7,7 +7,7 @@ import math
 import pandas as pd
 
 from hedge_fund.domain.portfolio import TargetPortfolio
-from hedge_fund.domain.risk import LatchPoint, NavHistory, RiskVerdict
+from hedge_fund.domain.risk import LatchPoint, LatchState, NavHistory, RiskVerdict
 from hedge_fund.domain.snapshot import PriceSnapshot
 from hedge_fund.engine.portfolio.risk_model import DEFAULT_RISK, RiskParams, validate_risk_params
 from hedge_fund.engine.risk.breakers import (
@@ -35,6 +35,7 @@ def assess_portfolio(
     benchmark: pd.Series,
     *,
     nav: NavHistory = (),
+    latch: LatchState | None = None,
     limits: RiskLimits = DEFAULT_LIMITS,
     breakers: BreakerParams = DEFAULT_BREAKERS,
     risk: RiskParams = DEFAULT_RISK,
@@ -48,16 +49,19 @@ def assess_portfolio(
     position sector that differs from the snapshot's, on a NAV history ending after
     ``as_of`` or malformed, or on any invalid param set (all checked up front, even for an
     empty book); factor-model errors (zero benchmark variance, too few usable days)
-    propagate.
+    propagate. ``latch`` is ``drawdown_latch`` over the same snapshots as ``nav`` (the cycle
+    passes it); without one it is replayed from ``nav`` as a book that is never flat, so a
+    trip never re-arms.
     """
     benchmark = naive_dates(benchmark)
     validate_book_inputs(target, snapshot, benchmark, nav)
     validate_limits(limits)
     validate_breakers(breakers)
     validate_risk_params(risk)
-    latch = drawdown_latch(
-        tuple(LatchPoint(date=p.date, nav=p.nav, is_flat=False) for p in nav), params=breakers
-    )
+    if latch is None:  # flatness unknown: a never-flat book, whose latch never re-arms
+        latch = drawdown_latch(
+            tuple(LatchPoint(date=p.date, nav=p.nav, is_flat=False) for p in nav), params=breakers
+        )
     state = check_breakers(nav, latch, params=breakers)
     weights = {p.ticker: p.weight for p in target.positions}
     if weights:

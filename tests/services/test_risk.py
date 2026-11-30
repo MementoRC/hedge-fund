@@ -10,10 +10,10 @@ import pytest
 
 from hedge_fund.domain.portfolio import TargetPortfolio
 from hedge_fund.domain.research import NameResearch, ResearchResult, Verdict
-from hedge_fund.domain.risk import BreakerState, NavPoint, RiskVerdict
+from hedge_fund.domain.risk import BreakerState, LatchPoint, NavPoint, RiskVerdict
 from hedge_fund.domain.shortlist import Candidate, Side
 from hedge_fund.engine.portfolio.risk_model import RiskParams
-from hedge_fund.engine.risk.breakers import BreakerParams
+from hedge_fund.engine.risk.breakers import BreakerParams, drawdown_latch
 from hedge_fund.engine.risk.factor_model import empty_breakdown
 from hedge_fund.engine.risk.limits import RiskLimits
 from hedge_fund.services.portfolio import build_portfolio
@@ -215,3 +215,22 @@ def test_flat_benchmark_propagates_the_factor_model_error() -> None:
     flat = pd.Series(400.0, index=SNAPSHOT.closes.index)
     with pytest.raises(ValueError, match="zero variance"):
         assess_portfolio(_book(), SNAPSHOT, flat)
+
+
+def test_a_rearmed_latch_does_not_halt_below_the_all_time_peak() -> None:
+    # Tripped 39 days ago, flat from 38 days ago, re-armed yesterday at 90: 10% under 100.
+    points = tuple(
+        LatchPoint(AS_OF - timedelta(days=ago), nav, flat)
+        for ago, nav, flat in (
+            (40, 100.0, False),
+            (39, 90.0, False),
+            (38, 90.0, True),
+            (1, 90.0, True),
+            (0, 90.0, True),
+        )
+    )
+    nav = tuple(NavPoint(p.date, p.nav) for p in points)
+    verdict = _assess(_empty(), nav=nav, latch=drawdown_latch(points))
+    assert (verdict.approved, verdict.halt) == (True, False)
+    assert verdict.breakers.drawdown == 0.0
+    assert _assess(_empty(), nav=nav).halt is True  # no latch: a never-flat book stays tripped

@@ -187,6 +187,8 @@ class BacktestRun:
     sharpe: float | None
     beta: float | None
     breaker_days: int
+    flatten_count: int
+    cooldown_cycles: int
     biases: tuple[str, ...]
 
 
@@ -402,6 +404,9 @@ def _funnel(report: CycleReport) -> Funnel:
     )
 
 
+_BREAKER_OUTCOMES = frozenset({CycleOutcome.FLATTENED_BREAKER, CycleOutcome.HALTED_COOLDOWN})
+
+
 def _cycle_row(report: CycleReport) -> CycleRow:
     verdict = report.verdict
     return CycleRow(
@@ -412,7 +417,7 @@ def _cycle_row(report: CycleReport) -> CycleRow:
         vetoes=()
         if verdict is None
         else tuple(f"{v.check}: {v.detail}" for v in verdict.violations),
-        halted=False if verdict is None else verdict.halt,
+        halted=report.outcome in _BREAKER_OUTCOMES or (verdict is not None and verdict.halt),
         approval=None if report.decision is None else report.decision.status,
         budget=None if report.budget is None else report.budget.budget,
         spent=None if report.spend is None else report.spend.total,
@@ -454,5 +459,7 @@ def _run(report: BacktestReport) -> BacktestRun:
         sharpe=metrics.strategy.sharpe,
         beta=metrics.beta,
         breaker_days=metrics.honesty.daily_breaker_days + metrics.honesty.drawdown_breaker_days,
+        flatten_count=metrics.honesty.flatten_count,
+        cooldown_cycles=metrics.honesty.cooldown_cycles,
         biases=report.biases,
     )

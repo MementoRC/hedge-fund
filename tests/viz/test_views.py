@@ -673,6 +673,22 @@ def test_the_funnel_counts_researched_names_and_the_row_carries_halt_and_error()
     assert row.error == "RuntimeError: boom"
 
 
+@pytest.mark.parametrize("outcome", [CycleOutcome.FLATTENED_BREAKER, CycleOutcome.HALTED_COOLDOWN])
+def test_a_breaker_cycle_without_a_verdict_is_halted(outcome: CycleOutcome) -> None:
+    [row] = cycle_view((make_cycle(DAY0, outcome=outcome),)).rows
+    assert row.halted is True
+
+
+def test_backtest_view_carries_the_flatten_and_cooldown_counts() -> None:
+    report = _backtest_report()
+    honesty = dataclasses.replace(report.metrics.honesty, flatten_count=1, cooldown_cycles=2)
+    report = dataclasses.replace(
+        report, metrics=dataclasses.replace(report.metrics, honesty=honesty)
+    )
+    [run] = backtest_view((report,), (), None).runs
+    assert (run.flatten_count, run.cooldown_cycles) == (1, 2)
+
+
 def test_every_view_builds_from_the_demo_workspace(workspace: Workspace) -> None:
     overview = overview_view(workspace.snapshots, workspace.benchmark, workspace.cycles)
     portfolio = portfolio_view(workspace.snapshots, workspace.benchmark, workspace.cycles)

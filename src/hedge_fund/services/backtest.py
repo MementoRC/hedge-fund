@@ -21,6 +21,7 @@ from hedge_fund.domain.backtest import (
 from hedge_fund.domain.cycle import CycleOptions, CycleOutcome, CycleReport
 from hedge_fund.domain.risk import NavHistory
 from hedge_fund.domain.shortlist import Shortlist
+from hedge_fund.engine.account import latch_points
 from hedge_fund.engine.backtest.benchmark import BENCHMARK, benchmark_curve
 from hedge_fund.engine.backtest.calendar import in_window, rebalance_days, trading_days
 from hedge_fund.engine.backtest.clock import SimClock
@@ -130,6 +131,7 @@ def run_backtest(
         deps.broker.events,
         reports,
         flagged=flagged,
+        points=latch_points(deps.snapshot_store.snapshots(), as_of=end),
         params=deps.params.breakers,
         max_halt_streak=deps.max_halt_streak,
     )

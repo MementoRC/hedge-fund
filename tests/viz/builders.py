@@ -9,7 +9,7 @@ from typing import Any
 from hedge_fund.domain.account import AccountSnapshot
 from hedge_fund.domain.cycle import CycleOutcome, CycleReport
 from hedge_fund.domain.portfolio import Position, TargetPortfolio
-from hedge_fund.domain.risk import NavHistory, NavPoint
+from hedge_fund.domain.risk import LatchPoint, NavHistory, NavPoint
 from hedge_fund.domain.shortlist import Side
 
 DAY0 = date(2024, 1, 2)
@@ -17,6 +17,11 @@ DAY0 = date(2024, 1, 2)
 
 def make_nav(*values: float, start: date = DAY0) -> NavHistory:
     return tuple(NavPoint(date=start + timedelta(days=i), nav=v) for i, v in enumerate(values))
+
+
+def make_points(nav: NavHistory, *, flat: bool = False) -> tuple[LatchPoint, ...]:
+    """``nav`` as drawdown-latch points that all share one flatness."""
+    return tuple(LatchPoint(date=p.date, nav=p.nav, is_flat=flat) for p in nav)
 
 
 def make_snapshots(*values: float, start: date = DAY0) -> tuple[AccountSnapshot, ...]:

@@ -13,6 +13,7 @@ from hedge_fund.adapters.backtest.report import load_backtest_reports, save_back
 from hedge_fund.domain.backtest import RESIDUAL_BIASES, BacktestReport, SimCosts
 from hedge_fund.domain.risk import NavPoint
 from hedge_fund.engine.backtest.metrics import backtest_metrics
+from tests.viz.builders import make_points
 
 D0 = date(2024, 1, 1)
 
@@ -27,7 +28,7 @@ def _report() -> BacktestReport:
     """
     curve = _curve(100.0, 120.0, 96.0, 115.2)
     benchmark = _curve(50.0, 51.0, 49.5, 52.0)
-    metrics = backtest_metrics(curve, benchmark, (), (), flagged=())
+    metrics = backtest_metrics(curve, benchmark, (), (), flagged=(), points=make_points(curve))
     honesty = dataclasses.replace(
         metrics.honesty,
         price_unresolved={"no close": 2, "stale": 1},

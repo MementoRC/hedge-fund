@@ -228,13 +228,16 @@ class TradingCosts:
 
 @dataclass(frozen=True)
 class Honesty:
-    """What a backtest dropped, rejected, closed out or would have tripped.
+    """What a backtest dropped, rejected, closed out or tripped.
 
     Ticker counts are distinct tickers over the whole run. ``price_unresolved`` and
     ``rejects`` are keyed by reason; ``outcomes`` by ``CycleOutcome`` value.
-    ``max_halt_streak`` is the longest observed run of halted rebalances, ``halt_streak_limit``
-    the limit it was compared against; all three halt fields are ``None`` for a report
-    stored before they existed (unknown, not zero).
+    ``daily_breaker_days`` are days the daily-loss breaker would trip; ``drawdown_breaker_days``
+    are days the drawdown latch was LATCHED. ``max_halt_streak`` is the longest observed run
+    of halted rebalances, ``halt_streak_limit`` the limit it was compared against; all three
+    halt fields are ``None`` for a report stored before they existed (unknown, not zero).
+    ``flatten_count`` and ``cooldown_cycles`` count FLATTENED_BREAKER and HALTED_COOLDOWN
+    cycles (0 for a report stored before them: no flatten existed then).
     """
 
     price_unresolved: Mapping[str, int]
@@ -248,6 +251,8 @@ class Honesty:
     max_halt_streak: int | None = None
     halt_streak_exceeded: bool | None = None
     halt_streak_limit: int | None = None
+    flatten_count: int = 0
+    cooldown_cycles: int = 0
 
 
 @dataclass(frozen=True)

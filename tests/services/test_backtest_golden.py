@@ -354,3 +354,4 @@ def test_a_planted_crash_flattens_the_book_before_planning(halted: Replay) -> No
         CycleOutcome.FLATTENED_BREAKER.value: 1,
     }
     assert halted.report.metrics.honesty.daily_breaker_days == 1
+    assert halted.report.metrics.honesty.flatten_count == 1

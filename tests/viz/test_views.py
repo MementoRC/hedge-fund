@@ -37,6 +37,7 @@ from tests.viz.builders import (
     DAY0,
     make_cycle,
     make_nav,
+    make_points,
     make_position,
     make_snapshots,
     make_target,
@@ -498,7 +499,9 @@ def _backtest_report() -> BacktestReport:
         costs=SimCosts(),
         trading_days=4,
         rebalances=1,
-        metrics=backtest_metrics(curve, make_nav(50.0, 51.0, 52.0, 53.0), (), (), flagged=()),
+        metrics=backtest_metrics(
+            curve, make_nav(50.0, 51.0, 52.0, 53.0), (), (), flagged=(), points=make_points(curve)
+        ),
     )
 
 

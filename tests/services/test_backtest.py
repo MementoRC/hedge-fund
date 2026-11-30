@@ -28,9 +28,13 @@ from hedge_fund.domain.backtest import (
 )
 from hedge_fund.domain.cycle import CycleOptions, CycleOutcome, CycleReport
 from hedge_fund.domain.macro import MACRO_SERIES
+from hedge_fund.domain.orders import Order, OrderAction, OrderPlan
+from hedge_fund.domain.risk import BreakerState, RiskVerdict
 from hedge_fund.domain.shortlist import Candidate, Shortlist, Side
 from hedge_fund.engine.backtest.clock import SimClock
 from hedge_fund.engine.backtest.pit_prices import closes_as_of
+from hedge_fund.engine.risk.breakers import BreakerParams
+from hedge_fund.engine.risk.factor_model import empty_breakdown
 from hedge_fund.ports.macro import MacroProvider, MacroProviderError
 from hedge_fund.ports.research import Researcher
 from hedge_fund.services.backtest import (
@@ -40,7 +44,7 @@ from hedge_fund.services.backtest import (
     backtest_run_id,
     run_backtest,
 )
-from hedge_fund.services.cycle import CycleDeps
+from hedge_fund.services.cycle import CycleDeps, CycleParams
 from tests.factories import make_closes, make_frozen_data
 from tests.fakes import (
     InMemoryReportStore,
@@ -549,3 +553,99 @@ def test_flatten_and_cooldown_cycles_are_accepted_outcomes() -> None:
         CycleOutcome.HALTED_COOLDOWN,
     }
     assert expected == ACCEPTED_OUTCOMES
+
+
+CRASH = date(2024, 1, 16)  # a Tuesday
+REBALANCES = [
+    date(2024, 1, 1),
+    FEB_1,
+    date(2024, 3, 1),
+    date(2024, 4, 1),
+    date(2024, 5, 1),
+    date(2024, 6, 3),
+]
+
+
+def _crash_deps(**changes: Any) -> BacktestDeps:
+    """130 business days from 2024-01-01, no split or dividend: AAA trades at 100, then at 80
+    from CRASH on; BBB holds at 50; SPY is a random walk."""
+    days = pd.bdate_range("2024-01-01", periods=130)
+    closes = pd.DataFrame(
+        {
+            "AAA": np.where(days >= pd.Timestamp(CRASH), 80.0, 100.0),
+            "BBB": 50.0,
+            "SPY": make_closes(["SPY"], n_days=130)["SPY"].to_numpy(),
+        },
+        index=days,
+    )
+    data = make_frozen_data(
+        closes=closes, opens=closes.copy(), end=days[-1].date(), splits=(), dividends=()
+    )
+    return _deps(data, **changes)
+
+
+def _buy_aaa_once(monkeypatch: pytest.MonkeyPatch) -> list[date]:
+    """Replace the cycle's planning: the first call buys 900 AAA (about 90% of the cash), later
+    calls plan nothing (NOTHING_TO_DO). Returns the dates planning ran on."""
+    planned: list[date] = []
+
+    def plan(
+        deps: CycleDeps, run: Any, current: AccountSnapshot, nav: Any, latch: Any, **_: Any
+    ) -> tuple[RiskVerdict, OrderPlan]:
+        planned.append(run.as_of)
+        orders = (Order("AAA", OrderAction.BUY, 900, 100.0, 90_000.0),) if len(planned) == 1 else ()
+        quiet = BreakerState(0.0, 0.0, daily_tripped=False, drawdown_tripped=False)
+        run.verdict = RiskVerdict(run.as_of, True, False, (), empty_breakdown(), quiet)
+        run.plan = OrderPlan(run.as_of, orders, {}, {}, None)
+        return run.verdict, run.plan
+
+    monkeypatch.setattr("hedge_fund.services.cycle._plan", plan)
+    return planned
+
+
+def test_a_crash_is_flattened_cooled_down_and_rearmed(monkeypatch: pytest.MonkeyPatch) -> None:
+    planned = _buy_aaa_once(monkeypatch)
+    deps = _crash_deps()
+    report = run_backtest(deps, start=date(2024, 1, 1), end=deps.data.end)
+    assert isinstance(deps.report_store, InMemoryReportStore)
+    cycles = deps.report_store.load_all().reports
+    assert [c.as_of for c in cycles] == REBALANCES
+    assert [c.outcome for c in cycles] == [
+        CycleOutcome.SUBMITTED,
+        CycleOutcome.FLATTENED_BREAKER,  # tripped on CRASH, still holding on Feb 1
+        *[CycleOutcome.NOTHING_TO_DO] * 4,  # flat Feb 2, re-armed Mar 1 (Feb 2 + 28 days)
+    ]
+    assert planned == [REBALANCES[0], *REBALANCES[2:]]  # no planning on the flatten day
+    flatten = cycles[1].plan
+    assert flatten is not None
+    assert [(o.ticker, o.action, o.shares) for o in flatten.orders] == [
+        ("AAA", OrderAction.SELL, 900)
+    ]
+    assert deps.broker.positions() == ()
+    assert isinstance(deps.snapshot_store, InMemorySnapshotStore)
+    assert min(s.equity for s in deps.snapshot_store.saved) > 0
+    honesty = report.metrics.honesty
+    assert (honesty.flatten_count, honesty.cooldown_cycles) == (1, 0)
+    # LATCHED from Tue Jan 16 to Thu Feb 29: 12 January and 21 February business days.
+    assert (honesty.daily_breaker_days, honesty.drawdown_breaker_days) == (1, 33)
+    assert (honesty.max_halt_streak, honesty.halt_streak_exceeded) == (0, False)
+
+
+def test_a_cooldown_longer_than_a_month_holds_one_rebalance_then_rearms(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    planned = _buy_aaa_once(monkeypatch)
+    params = replace(CycleParams(), breakers=BreakerParams(rearm_after_days=40))
+    deps = _crash_deps(params=params)  # flat Feb 2, re-armed Mar 13
+    report = run_backtest(deps, start=date(2024, 1, 1), end=deps.data.end)
+    assert isinstance(deps.report_store, InMemoryReportStore)
+    assert [c.outcome for c in deps.report_store.load_all().reports] == [
+        CycleOutcome.SUBMITTED,
+        CycleOutcome.FLATTENED_BREAKER,
+        CycleOutcome.HALTED_COOLDOWN,
+        *[CycleOutcome.NOTHING_TO_DO] * 3,
+    ]
+    assert planned == [REBALANCES[0], *REBALANCES[3:]]
+    honesty = report.metrics.honesty
+    assert (honesty.flatten_count, honesty.cooldown_cycles) == (1, 1)
+    assert (honesty.max_halt_streak, honesty.halt_streak_exceeded) == (1, False)

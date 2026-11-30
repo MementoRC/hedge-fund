@@ -17,14 +17,14 @@ from hedge_fund.domain.account import AccountSnapshot
 from hedge_fund.domain.approval import ApprovalDecision, ApprovalStatus
 from hedge_fund.domain.cost import BudgetPlan, PriceTable, Spend
 from hedge_fund.domain.cycle import CycleOptions, CycleOutcome, CycleReport
-from hedge_fund.domain.execution import ExecutionReport
+from hedge_fund.domain.execution import ExecutionReport, SubmitStatus
 from hedge_fund.domain.fundamentals import FundamentalsSnapshot
 from hedge_fund.domain.ledger import SubmittedOrder
 from hedge_fund.domain.macro import MACRO_SERIES, RATE_SERIES, RISKOFF_SERIES
 from hedge_fund.domain.orders import OrderPlan
 from hedge_fund.domain.portfolio import TargetPortfolio
 from hedge_fund.domain.research import ResearchResult
-from hedge_fund.domain.risk import NavHistory, RiskVerdict
+from hedge_fund.domain.risk import LatchStatus, NavHistory, RiskVerdict
 from hedge_fund.domain.shortlist import Shortlist
 from hedge_fund.domain.snapshot import PriceSnapshot
 from hedge_fund.engine.account import latch_points, nav_history
@@ -45,7 +45,13 @@ from hedge_fund.engine.factors.score import score
 from hedge_fund.engine.ledger.deadline import fill_deadline
 from hedge_fund.engine.ledger.open_order import is_open
 from hedge_fund.engine.ledger.submitted import submitted_orders
-from hedge_fund.engine.orders import DEFAULT_ORDERS, OrderParams, generate_orders, order_prices
+from hedge_fund.engine.orders import (
+    DEFAULT_ORDERS,
+    OrderParams,
+    flatten_orders,
+    generate_orders,
+    order_prices,
+)
 from hedge_fund.engine.portfolio.alpha import DEFAULT_ALPHA, AlphaParams
 from hedge_fund.engine.portfolio.correlation import DEFAULT_CORRELATION, CorrelationParams
 from hedge_fund.engine.portfolio.optimize import DEFAULT_OPTIMIZE, OptimizeParams
@@ -89,6 +95,7 @@ _NOT_APPROVED: Mapping[ApprovalStatus, CycleOutcome] = {
     ApprovalStatus.NOTHING_TO_DO: CycleOutcome.NOTHING_TO_DO,
     ApprovalStatus.REJECTED: CycleOutcome.REJECTED,
 }
+_FLATTEN_FAILED = frozenset({SubmitStatus.REJECTED, SubmitStatus.ERROR})
 
 
 class ReportSaveError(Exception):
@@ -108,6 +115,10 @@ class SubmissionWindowError(RuntimeError):
 
 class PendingOrdersError(RuntimeError):
     """Outside dry-run, orders an earlier cycle submitted are still open at the broker."""
+
+
+class FlattenError(RuntimeError):
+    """A breaker flatten leg came back REJECTED or ERROR; the next cycle retries the flatten."""
 
 
 @dataclass(frozen=True)
@@ -257,6 +268,10 @@ def _cycle(
     A budget that fits no name (7c) ends the cycle NOTHING_TO_DO after the shortlist: no
     portfolio, no orders, no approval, no broker write. A dry run ends before the approval
     and the open-orders check (no ``order_status`` lookup).
+
+    A LATCHED drawdown latch replaces steps 4-12: a book that is not flat is flattened
+    (FLATTENED_BREAKER), a flat one cools down (HALTED_COOLDOWN). The daily-loss breaker
+    halts (HALTED_PREFLIGHT) only while ARMED.
     """
     _check_live(run.as_of, today)
     _check_not_a_moving_read(run.as_of, today, run.started_at)
@@ -275,7 +290,9 @@ def _cycle(
     run.stage = "preflight"
     latch = drawdown_latch(points, params=deps.params.breakers)
     state = check_breakers(nav, latch, params=deps.params.breakers)
-    if state.daily_tripped or state.drawdown_tripped:
+    if latch.status is LatchStatus.LATCHED:
+        return _flatten_or_cool_down(deps, run, current, options=options, now=now)
+    if state.daily_tripped:
         return CycleOutcome.HALTED_PREFLIGHT
     planned = _plan(deps, run, current, nav, today=today, options=options, data=data)
     if planned is None:
@@ -374,13 +391,62 @@ def _approve_and_execute(
         return _NOT_APPROVED[decision.status]
     _check_window(run, options, now)  # a human may have answered after 09:25 ET
     run.stage = "execution"
+    _execute(deps, run, plan)
+    return CycleOutcome.SUBMITTED
+
+
+def _flatten_or_cool_down(
+    deps: CycleDeps,
+    run: _Run,
+    current: AccountSnapshot,
+    *,
+    options: CycleOptions,
+    now: Callable[[], datetime],
+) -> CycleOutcome:
+    """The drawdown latch is LATCHED: close a book that is not flat, else cool down.
+
+    The flatten is the risk engine's own action: no planning, no LLM, no approval gate, so
+    nothing can veto it (``run.verdict`` and ``run.decision`` stay unset). A dry run builds
+    the plan and stops (DRY_RUN). A closed submission window or orders an earlier cycle left
+    open hold it for the next cycle (HALTED_COOLDOWN). A REJECTED or ERROR leg raises
+    FlattenError; a held name with no close within 7 days raises ValueError.
+    """
+    if not current.holdings:
+        return CycleOutcome.HALTED_COOLDOWN
+    run.stage = "flatten"
+    tickers = [holding.ticker for holding in current.holdings]
+    prices = _held_prices(deps.prices, tickers, as_of=run.as_of)
+    run.order_prices = prices
+    orders = flatten_orders(current.holdings, {t: price for t, (price, _) in prices.items()})
+    plan = OrderPlan(
+        as_of=run.as_of, orders=tuple(orders), skipped={}, residual_weight={}, blocked=None
+    )
+    run.plan = plan
+    if options.dry_run:
+        return CycleOutcome.DRY_RUN
+    if _window_closed(run, options, now) is not None or _open_orders(deps, run, plan, now):
+        return CycleOutcome.HALTED_COOLDOWN
+    run.stage = "flatten"
+    execution = _execute(deps, run, plan)
+    failed = [result for result in execution.results if result.status in _FLATTEN_FAILED]
+    if failed:
+        listed = ", ".join(
+            f"{r.request.client_order_id} ({r.status.value}: {r.reason})" for r in failed
+        )
+        raise FlattenError(f"{len(failed)} flatten order(s) failed: {listed}")
+    return CycleOutcome.FLATTENED_BREAKER
+
+
+def _execute(deps: CycleDeps, run: _Run, plan: OrderPlan) -> ExecutionReport:
+    """``execute_plan`` into ``run.execution``; if it raises, the run records the plan's ids."""
     try:
-        run.execution = execute_plan(plan, deps.broker)
+        execution = execute_plan(plan, deps.broker)
     except BaseException:
         run.execution_interrupted = True
         run.planned_client_order_ids = _planned_ids(plan)
         raise
-    return CycleOutcome.SUBMITTED
+    run.execution = execution
+    return execution
 
 
 def _check_window(run: _Run, options: CycleOptions, now: Callable[[], datetime]) -> None:

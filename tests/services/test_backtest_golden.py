@@ -338,15 +338,19 @@ def test_golden_nav_orders_positions_and_metrics(api: Replay) -> None:
     assert metrics.costs.borrow == pytest.approx(GOLDEN_BORROW, rel=1e-9)
 
 
-def test_a_planted_crash_halts_that_cycle_before_planning(halted: Replay) -> None:
+def test_a_planted_crash_flattens_the_book_before_planning(halted: Replay) -> None:
     assert [c.outcome for c in halted.cycles] == [
         CycleOutcome.SUBMITTED,
-        CycleOutcome.HALTED_PREFLIGHT,
+        CycleOutcome.FLATTENED_BREAKER,
     ]
-    assert halted.cycles[1].plan is None
-    honesty = halted.report.metrics.honesty
-    assert dict(honesty.outcomes) == {
+    second = halted.cycles[1]
+    assert (second.verdict, second.decision, second.shortlist) == (None, None, None)
+    assert second.account is not None
+    assert second.plan is not None
+    held = {h.ticker: h.shares for h in second.account.holdings}
+    assert {o.ticker: o.shares for o in second.plan.orders} == {t: abs(n) for t, n in held.items()}
+    assert dict(halted.report.metrics.honesty.outcomes) == {
         CycleOutcome.SUBMITTED.value: 1,
-        CycleOutcome.HALTED_PREFLIGHT.value: 1,
+        CycleOutcome.FLATTENED_BREAKER.value: 1,
     }
-    assert honesty.daily_breaker_days == 1
+    assert halted.report.metrics.honesty.daily_breaker_days == 1

@@ -249,11 +249,13 @@ def test_a_daily_loss_halts_before_any_data_or_research() -> None:
     _untouched(world)
 
 
-def test_a_drawdown_halts_too() -> None:
-    # Peak 1,090,000 two days ago, flat since: daily loss 0, drawdown 8.3%.
+def test_a_latched_flat_book_cools_down_before_any_data_or_research() -> None:
+    # Peak 1,090,000 two days ago, flat since: tripped at 8.3% on a flat book, so it cools down.
     reads = [_read(AS_OF - timedelta(days=2), 1_090_000.0), _read(AS_OF - timedelta(1), EQUITY)]
     world = World(snapshot_store=InMemorySnapshotStore(reads))
-    assert _run(world).outcome is CycleOutcome.HALTED_PREFLIGHT
+    report = _run(world)
+    assert report.outcome is CycleOutcome.HALTED_COOLDOWN
+    assert (report.failed_stage, report.error, report.plan) == (None, None, None)
     _untouched(world)
 
 
@@ -261,6 +263,154 @@ def test_a_rearmed_latch_passes_the_preflight() -> None:
     world = World(snapshot_store=_rearmed_store())
     report = _run(world, options=DRY)
     assert report.outcome is CycleOutcome.DRY_RUN
+
+
+# --- the drawdown latch: flatten and cooldown ---------------------------------------------
+
+FLATTEN_IDS = [f"hf-{AS_OF}-T0-sell-10", f"hf-{AS_OF}-{HELD_OUTSIDE}-buy_to_cover-5"]
+
+
+def _latched_store() -> InMemorySnapshotStore:
+    """Peak 1,090,000 two days ago and 1,000,000 yesterday, holding LONG_SHORT: LATCHED."""
+    return InMemorySnapshotStore(
+        [
+            dataclasses.replace(_read(AS_OF - timedelta(days=2), 1_090_000.0), holdings=LONG_SHORT),
+            dataclasses.replace(_read(AS_OF - timedelta(days=1), EQUITY), holdings=LONG_SHORT),
+        ]
+    )
+
+
+def _latched(**changes: Any) -> World:
+    """A LATCHED world whose broker still holds LONG_SHORT (today's read is not flat)."""
+    broker = changes.pop("broker", ScriptedBroker(holdings=LONG_SHORT))
+    return World(broker=broker, snapshot_store=_latched_store(), **changes)
+
+
+def test_a_latched_book_is_flattened_without_planning_or_the_gate() -> None:
+    world = _latched()
+    report = _run(world)
+    assert report.outcome is CycleOutcome.FLATTENED_BREAKER
+    assert (report.failed_stage, report.error) == (None, None)
+    assert world.broker.submitted == FLATTEN_IDS
+    assert world.gate.summaries == []
+    assert (report.verdict, report.decision, report.shortlist) == (None, None, None)
+    assert report.plan is not None
+    assert report.plan.blocked is None
+    assert [(o.ticker, o.action, o.shares) for o in report.plan.orders] == [
+        ("T0", OrderAction.SELL, 10),
+        (HELD_OUTSIDE, OrderAction.BUY_TO_COVER, 5),
+    ]
+    last = FRAME.iloc[-1]
+    assert report.order_prices == {
+        "T0": (float(last["T0"]), AS_OF),
+        HELD_OUTSIDE: (float(last[HELD_OUTSIDE]), AS_OF),
+    }
+    assert report.execution is not None
+    assert [r.status for r in report.execution.results] == [SubmitStatus.ACCEPTED] * 2
+    window = AS_OF - timedelta(days=cycle.HELD_PRICE_DAYS)
+    assert world.prices.closes_calls == [(("T0", HELD_OUTSIDE), window, AS_OF)]
+    assert (world.researcher.calls, world.fundamentals.calls) == ([], [])
+
+
+def test_a_latched_book_with_a_daily_loss_follows_the_latch() -> None:
+    # Tripped at 8.2% on Sep 27; today is -2.9% on yesterday: the latch outranks the halt.
+    reads = [
+        dataclasses.replace(_read(date(2026, 9, 27), 1_100_000.0), holdings=LONG_SHORT),
+        dataclasses.replace(_read(date(2026, 9, 28), 1_010_000.0), holdings=LONG_SHORT),
+        dataclasses.replace(_read(date(2026, 9, 29), 1_030_000.0), holdings=LONG_SHORT),
+    ]
+    world = World(
+        broker=ScriptedBroker(holdings=LONG_SHORT), snapshot_store=InMemorySnapshotStore(reads)
+    )
+    assert _run(world).outcome is CycleOutcome.FLATTENED_BREAKER
+    assert world.broker.submitted == FLATTEN_IDS
+
+
+def test_a_dry_run_of_a_latched_book_builds_the_flatten_and_submits_nothing() -> None:
+    world = _latched()
+    report = _run(world, options=DRY)
+    assert report.outcome is CycleOutcome.DRY_RUN
+    assert report.plan is not None
+    assert len(report.plan.orders) == 2
+    assert report.order_prices is not None
+    assert set(report.order_prices) == {"T0", HELD_OUTSIDE}
+    assert (world.broker.submitted, world.gate.summaries, world.broker.looked_up) == ([], [], [])
+    assert report.execution is None
+    assert world.snapshot_store.saved == _latched_store().saved
+
+
+def test_a_closed_window_holds_the_flatten_for_the_next_cycle() -> None:
+    world = _latched()
+    report = _run(world, now=Clock(EVENING, EVENING, SESSION))
+    assert report.outcome is CycleOutcome.HALTED_COOLDOWN
+    assert (report.failed_stage, report.error, report.execution) == (None, None, None)
+    assert report.plan is not None
+    assert world.broker.submitted == []
+
+
+def test_open_orders_from_an_earlier_cycle_hold_the_flatten_for_the_next_cycle() -> None:
+    world = World()
+    ids = _earlier_cycle(world)  # Tuesday: six opg orders queued; it saved a flat 1,000,000 read
+    _open_at_broker(world, ids)
+    world.snapshot_store.saved.insert(0, _read(PRIOR_AS_OF - timedelta(days=1), 1_090_000.0))
+    world.broker.holdings = LONG_SHORT  # today's read is not flat
+    report = _run(world, now=Clock(MORNING))
+    assert report.outcome is CycleOutcome.HALTED_COOLDOWN
+    assert (report.failed_stage, report.error) == (None, None)
+    assert world.broker.submitted == []
+    assert sorted(world.broker.looked_up) == sorted(ids)
+
+
+def test_a_retry_on_the_same_as_of_reuses_the_flatten_ids() -> None:
+    world = _latched()
+    assert _run(world).outcome is CycleOutcome.FLATTENED_BREAKER
+    world.broker.script = dict.fromkeys(FLATTEN_IDS, SubmitStatus.DUPLICATE)
+    again = _run(world, now=Clock(EVENING + timedelta(minutes=5)))
+    assert again.outcome is CycleOutcome.FLATTENED_BREAKER
+    assert world.broker.submitted == FLATTEN_IDS * 2
+    assert world.broker.looked_up == []  # its own ids are not "earlier" orders
+
+
+def test_a_held_name_without_a_price_within_seven_days_fails_the_flatten() -> None:
+    world = _latched(prices=FakeProvider(_stale("T0", "2026-09-16"), SECTORS))
+    with pytest.raises(ValueError, match=re.escape("T0 (last close 2026-09-16)")):
+        _run(world)
+    [report] = world.report_store.saved
+    assert (report.outcome, report.failed_stage) == (CycleOutcome.ERROR, "flatten")
+    assert world.broker.submitted == []
+
+
+@pytest.mark.parametrize(
+    ("outcome", "status"),
+    [
+        pytest.param(SubmitStatus.REJECTED, "rejected: scripted rejection", id="rejected"),
+        pytest.param(BrokerError("down"), "error: down", id="error"),
+    ],
+)
+def test_a_failed_flatten_leg_raises_flatten_error(
+    outcome: SubmitStatus | Exception, status: str
+) -> None:
+    world = _latched(broker=ScriptedBroker({FLATTEN_IDS[0]: outcome}, holdings=LONG_SHORT))
+    with pytest.raises(cycle.FlattenError, match=re.escape(f"{FLATTEN_IDS[0]} ({status})")):
+        _run(world)
+    [report] = world.report_store.saved
+    assert (report.outcome, report.failed_stage) == (CycleOutcome.ERROR, "flatten")
+    assert report.error is not None
+    assert report.error.startswith("FlattenError: 1 flatten order(s) failed: ")
+    assert report.execution is not None
+    assert world.broker.submitted == FLATTEN_IDS
+
+
+def test_an_interrupted_flatten_records_its_planned_ids() -> None:
+    world = _latched(
+        broker=ScriptedBroker({FLATTEN_IDS[0]: KeyboardInterrupt()}, holdings=LONG_SHORT)
+    )
+    with pytest.raises(KeyboardInterrupt):
+        _run(world)
+    [report] = world.report_store.saved
+    assert (report.outcome, report.failed_stage) == (CycleOutcome.INTERRUPTED, "flatten")
+    assert (report.execution, report.execution_interrupted) == (None, True)
+    assert report.planned_client_order_ids == tuple(FLATTEN_IDS)
 
 
 def test_a_dry_run_halts_on_todays_read_without_saving_it() -> None:

@@ -45,6 +45,8 @@ ACCEPTED_OUTCOMES = frozenset(
         CycleOutcome.NOTHING_TO_DO,
         CycleOutcome.BLOCKED,
         CycleOutcome.HALTED_PREFLIGHT,
+        CycleOutcome.FLATTENED_BREAKER,
+        CycleOutcome.HALTED_COOLDOWN,
     }
 )
 

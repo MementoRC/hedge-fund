@@ -537,3 +537,15 @@ def test_a_store_without_spy_aborts() -> None:
     )
     with pytest.raises(BacktestError, match="SPY"):
         _run(_deps(stripped))
+
+
+def test_flatten_and_cooldown_cycles_are_accepted_outcomes() -> None:
+    expected = {
+        CycleOutcome.SUBMITTED,
+        CycleOutcome.NOTHING_TO_DO,
+        CycleOutcome.BLOCKED,
+        CycleOutcome.HALTED_PREFLIGHT,
+        CycleOutcome.FLATTENED_BREAKER,
+        CycleOutcome.HALTED_COOLDOWN,
+    }
+    assert expected == ACCEPTED_OUTCOMES

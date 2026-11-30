@@ -259,6 +259,15 @@ def test_a_latched_flat_book_cools_down_before_any_data_or_research() -> None:
     _untouched(world)
 
 
+def test_a_dry_run_of_a_latched_flat_book_cools_down() -> None:
+    reads = [_read(AS_OF - timedelta(days=2), 1_090_000.0), _read(AS_OF - timedelta(1), EQUITY)]
+    world = World(snapshot_store=InMemorySnapshotStore(reads))
+    report = _run(world, options=DRY)
+    assert report.outcome is CycleOutcome.HALTED_COOLDOWN
+    assert (report.failed_stage, report.error, report.plan) == (None, None, None)
+    _untouched(world)
+
+
 def test_a_rearmed_latch_passes_the_preflight() -> None:
     world = World(snapshot_store=_rearmed_store())
     report = _run(world, options=DRY)

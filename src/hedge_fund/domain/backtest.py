@@ -274,8 +274,9 @@ RESIDUAL_BIASES: tuple[str, ...] = (
     "be held a few extra days (late additions never look ahead).",
     "Ticker reuse not listed in the flagged-spans file may remain: a reused symbol can "
     "return another company's prices, CIK and facts.",
-    "With monthly rebalances the breakers act only on the one-day move at cycle time; "
-    "the would-trip breaker-day counts are the main evidence of breaker behaviour.",
+    "The breakers are checked only at cycle time (monthly rebalances in a backtest): a "
+    "drawdown flatten can land up to one rebalance period after the actual cross, and the "
+    "daily-loss breaker sees only the one-day move on the cycle date.",
 )
 
 

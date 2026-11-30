@@ -30,6 +30,8 @@ def test_residual_biases_name_each_known_limitation() -> None:
         "Late removals",
         "Ticker reuse",
         "breakers",
+        "flatten",
+        "one rebalance period",
     ):
         assert any(keyword in entry for entry in RESIDUAL_BIASES), keyword
 

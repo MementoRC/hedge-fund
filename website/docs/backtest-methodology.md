@@ -6,7 +6,7 @@ The backtest asks one question: does the deterministic quant core, factors to sh
 
 The LLM research layer is out of scope. It cannot be backtested honestly: its models have seen the historical period and its tools fetch live vendor data. In the replay, research is replaced by a neutral stand-in that rates every long a buy and every short a sell with equal conviction, so every name is confirmed and the research layer neither adds nor removes anything. A good result therefore says something about the factors, the portfolio construction and the risk engine, and nothing about the LLM layer.
 
-Also out of scope in v1: settlement, attribution and thesis verification (they report on real research and real fills), same-day liquidation when a breaker trips, resuming an interrupted run, paid data for delisted names, and size-based slippage.
+Also out of scope in v1: settlement, attribution and thesis verification (they report on real research and real fills), same-day liquidation when a breaker trips (a drawdown flatten fills at the next open after the cycle that sees the trip), resuming an interrupted run, paid data for delisted names, and size-based slippage.
 
 ## How the replay works
 
@@ -14,7 +14,7 @@ The replay runs the same cycle code as live trading, with simulated parts inject
 
 1. The simulated broker closes out any held name that has stopped trading, applies splits and dividends dated that day, then fills pending orders at the day's open, with slippage.
 2. At the close it accrues short borrow cost, marks the book to market and saves an account snapshot. A snapshot is saved every trading day, so the circuit breakers see daily moves.
-3. The breakers are evaluated on those snapshots: the report counts the days they would have tripped, and, as in live trading, a tripped breaker halts planning when the next cycle runs.
+3. The breakers are evaluated on those snapshots. A daily-loss trip halts planning when the next cycle runs, as in live trading. A drawdown trip latches: the next cycle closes the whole book (sells longs, buys shorts back) with no planning or approval. The book then stays flat for 28 calendar days from the first flat snapshot after the trip, and re-arms with its peak re-based to that day's NAV. The report counts the days the daily-loss breaker would have tripped and the days the drawdown latch was latched.
 4. On the first trading day of each calendar month, after the close, a cycle runs with data up to that close. Its orders fill at the next trading day's open, as they would live. A window that starts mid-month first rebalances the following month.
 
 When the window ends, the harness computes the metrics and writes a summary.
@@ -52,7 +52,7 @@ These remain after the rules above, and every report prints them:
 - Membership accuracy depends on its source dataset.
 - Late removals: dataset dates can trail the effective date, so a removed stock may be held a few extra days (late additions never look ahead).
 - Ticker reuse not listed in the flagged-spans file may remain: a reused symbol can return another company's prices, CIK and facts.
-- With monthly rebalances the breakers act only on the one-day move at cycle time; the would-trip breaker-day counts are the main evidence of breaker behaviour.
+- The breakers are checked only at cycle time (monthly rebalances in a backtest): a drawdown flatten can land up to one rebalance period after the actual cross, and the daily-loss breaker sees only the one-day move on the cycle date.
 
 ### Membership coverage (survivorship)
 
@@ -66,6 +66,6 @@ Known gap: IR has a single open-ended membership row that joins the old Ingersol
 
 ## Honesty counts
 
-Next to the performance metrics (return against SPY, volatility, Sharpe ratio, maximum drawdown, turnover, trading costs and beta), the report gives counts of the unpriced members by reason (one reason is having no sector), members with no fundamentals, distinct flagged tickers excluded from a rebalance-day universe, held names that were closed out because they stopped trading, rejected orders, would-trip breaker days, and cycle outcomes such as blocked and halted. They show how much of the universe and how many cycles the result actually rests on.
+Next to the performance metrics (return against SPY, volatility, Sharpe ratio, maximum drawdown, turnover, trading costs and beta), the report gives counts of the unpriced members by reason (one reason is having no sector), members with no fundamentals, distinct flagged tickers excluded from a rebalance-day universe, held names that were closed out because they stopped trading, rejected orders, breaker days (days the daily-loss breaker would trip and days the drawdown latch was latched), drawdown flattens and cooldown cycles, and cycle outcomes such as blocked and halted. They show how much of the universe and how many cycles the result actually rests on.
 
 In the dashboard charts, the SPY benchmark may cover only part of the NAV window. It is then drawn over the dates it covers. The backtest report's benchmark and excess returns are full-window figures. The benchmark is left out when it does not overlap the NAV dates, or when any covered close is not positive and finite.

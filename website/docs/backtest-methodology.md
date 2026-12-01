@@ -19,6 +19,8 @@ The replay runs the same cycle code as live trading, with simulated parts inject
 
 When the window ends, the harness computes the metrics and writes a summary.
 
+The optimizer has no volatility or per-name risk-share constraint, and the risk engine vetoes a whole book that breaches either limit. So that near-misses do not leave the stale book in place, each cycle first runs a scale-down pass on the proposed book, with the risk check's own factor model: a name whose share of total variance is over its limit (less a 2% margin) is shrunk, then the whole book is scaled uniformly to bring its volatility under the limit (less the same margin). The pass only ever shrinks weights and never loosens a limit, and the risk engine still checks the adjusted book and keeps its veto. The scale factor and the clipped names are recorded on each cycle report.
+
 ## Costs
 
 - Fills at the next session's open, with 5 basis points of adverse slippage.

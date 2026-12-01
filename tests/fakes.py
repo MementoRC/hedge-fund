@@ -2,7 +2,7 @@
 
 import threading
 from collections.abc import Mapping, Sequence
-from datetime import UTC, date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -311,6 +311,19 @@ class InMemorySnapshotStore:
         if self.fail_on_read is not None:
             raise self.fail_on_read
         return tuple(self.saved)
+
+
+class InMemoryBreakerResetStore:
+    """BreakerResetStore keeping (day, recorded_at) pairs in ``saved``; ``latest`` is the max day."""
+
+    def __init__(self, days: Sequence[date] = ()) -> None:
+        self.saved: list[tuple[date, datetime | None]] = [(day, None) for day in days]
+
+    def record(self, day: date, *, recorded_at: datetime) -> None:
+        self.saved.append((day, recorded_at))
+
+    def latest(self) -> date | None:
+        return max((day for day, _ in self.saved), default=None)
 
 
 class InMemoryResearchStore:

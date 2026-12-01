@@ -72,7 +72,10 @@ class CycleReport:
     when ``execute_plan`` raised; ``execution`` is then None and
     ``planned_client_order_ids`` holds the plan's ids in submission order. ``budget`` is the
     pre-research plan (None without a budget, or when stored research was reused); ``spend``
-    covers the research runs this cycle made (None until research finished). Not validated.
+    covers the research runs this cycle made (None until research finished). ``terminal`` is
+    True when the cycle ran against a terminal drawdown latch (the total cap was reached; a
+    human ``breaker reset`` is needed); False for every other cycle and for reports written
+    before it existed. Not validated.
     """
 
     as_of: date
@@ -97,3 +100,4 @@ class CycleReport:
     planned_client_order_ids: tuple[str, ...]
     budget: BudgetPlan | None = None
     spend: Spend | None = None
+    terminal: bool = False

@@ -3,7 +3,8 @@
 Every float-typed field goes through ``decode_float``, so the ``"nan"`` / ``"inf"`` /
 ``"-inf"`` strings ``jsonable`` writes come back as floats. Research names reuse the
 research store's decoders. A malformed body raises KeyError, TypeError or ValueError.
-``budget`` and ``spend`` are absent from reports written before 7c: they decode as None.
+``budget`` and ``spend`` are absent from reports written before 7c: they decode as None. ``terminal`` is absent from reports written before the terminal latch: it
+decodes as False.
 """
 
 from __future__ import annotations
@@ -51,6 +52,7 @@ def decode_report(obj: Mapping[str, Any]) -> CycleReport:
         planned_client_order_ids=tuple(obj["planned_client_order_ids"]),
         budget=_optional(obj.get("budget"), _budget_plan),
         spend=_optional(obj.get("spend"), _spend),
+        terminal=obj.get("terminal", False),
     )
 
 
@@ -147,6 +149,7 @@ def _verdict(obj: Mapping[str, Any]) -> RiskVerdict:
             drawdown=decode_float(breakers["drawdown"]),
             daily_tripped=breakers["daily_tripped"],
             drawdown_tripped=breakers["drawdown_tripped"],
+            terminal=breakers.get("terminal", False),
         ),
     )
 

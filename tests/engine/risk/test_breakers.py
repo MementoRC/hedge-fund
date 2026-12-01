@@ -313,7 +313,7 @@ def test_a_flat_looking_point_while_armed_does_not_touch_the_latch() -> None:
 
 
 def test_no_new_trip_while_latched() -> None:
-    points = _points((0, 100.0, False), (1, 90.0, False), (2, 80.0, False))
+    points = _points((0, 100.0, False), (1, 90.0, False), (2, 85.0, False))  # 15%: inside the cap
     assert drawdown_latch(points) == LatchState(LatchStatus.LATCHED, _day(1), None, 100.0, None)
 
 
@@ -417,6 +417,50 @@ def test_the_breaker_state_reports_a_terminal_latch() -> None:
     state = check_breakers(nav, drawdown_latch(points))
     assert state.drawdown_tripped is True
     assert state.terminal is True
+
+
+@pytest.mark.parametrize("flat_at_breach", [True, False])
+def test_a_cap_breach_while_latched_is_terminal_even_after_a_full_recovery(
+    flat_at_breach: bool,
+) -> None:
+    # Tripped at 8% (day 1), flat day 2 (re-arm date day 30). Day 5 is 21% under the all-time
+    # high, day 6 recovers to the high: at the re-arm date the book is back at 0% drawdown.
+    points = _points(
+        (0, 100.0, False),
+        (1, 92.0, False),
+        (2, 92.0, True),
+        (5, 79.0, flat_at_breach),
+        (6, 100.0, True),
+        (30, 100.0, True),
+        (31, 100.0, True),
+    )
+    assert drawdown_latch(points[:3]).terminal is False
+    for state in latch_history(points)[3:]:
+        assert state.status is LatchStatus.LATCHED
+        assert state.terminal is True
+    assert drawdown_latch(points).rearm_date is None
+
+
+def test_a_breach_while_armed_stays_terminal_after_the_trip() -> None:
+    points = _points((0, 100.0, False), (1, 79.0, False), (2, 100.0, True), (400, 100.0, True))
+    states = latch_history(points)
+    assert states[0].terminal is False
+    assert all(s.terminal for s in states[1:])
+
+
+@pytest.mark.parametrize("field", ["max_total_drawdown", "drawdown"])
+def test_a_tiny_cap_never_trips_at_zero_loss(field: str) -> None:
+    params = BreakerParams(**{field: 1e-10})  # below the float tolerance
+    flat_nav = _points((0, 100.0, False), (1, 100.0, False), (2, 100.0, True))
+    for state in latch_history(flat_nav, params=params):
+        assert state.status is LatchStatus.ARMED
+        assert state.terminal is False
+
+
+def test_a_tiny_cap_still_trips_at_a_real_loss() -> None:
+    params = BreakerParams(max_total_drawdown=1e-10, drawdown=0.5)
+    latch = drawdown_latch(_points((0, 100.0, False), (1, 99.0, False)), params=params)
+    assert (latch.status, latch.terminal) == (LatchStatus.LATCHED, True)
 
 
 def _rows(points: tuple[LatchPoint, ...]) -> list[tuple[int, float, bool]]:

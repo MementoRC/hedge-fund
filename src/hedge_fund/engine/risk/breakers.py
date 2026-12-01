@@ -44,13 +44,19 @@ EMPTY_LATCH = LatchState(
 
 
 def drawdown_reached(drawdown: float, params: BreakerParams) -> bool:
-    """``drawdown`` is at or past ``params.drawdown`` (inclusive, within the float tolerance)."""
-    return drawdown >= params.drawdown - _TOLERANCE
+    """``drawdown`` is at or past ``params.drawdown`` (inclusive, within the float tolerance).
+
+    A zero drawdown never trips, however small the threshold.
+    """
+    return drawdown > 0 and drawdown >= params.drawdown - _TOLERANCE
 
 
 def total_drawdown_reached(drawdown: float, params: BreakerParams) -> bool:
-    """``drawdown`` from the all-time high is at or past ``params.max_total_drawdown``."""
-    return drawdown >= params.max_total_drawdown - _TOLERANCE
+    """``drawdown`` from the all-time high is at or past ``params.max_total_drawdown``.
+
+    Inclusive within the float tolerance; a zero drawdown never reaches the cap.
+    """
+    return drawdown > 0 and drawdown >= params.max_total_drawdown - _TOLERANCE
 
 
 def drawdown_latch(
@@ -73,8 +79,9 @@ def latch_history(
     and no new trip can happen. With ``flat_date`` set, the first point dated on or after
     ``flat_date + rearm_after_days`` re-arms, re-basing the peak to its NAV. A trip with no
     later flat point stays LATCHED. The all-time high (``hwm``) is never re-based; a drawdown
-    from it reaching ``params.max_total_drawdown`` makes the latch terminal, either by tripping
-    while ARMED or by refusing the re-arm: it stays LATCHED for good. Raises ValueError on invalid params or a malformed series
+    from it reaching ``params.max_total_drawdown`` at any point, ARMED or LATCHED, makes the
+    latch terminal for good: it trips if ARMED and never re-arms. Raises ValueError on invalid
+    params or a malformed series
     (a NAV that is not finite and > 0, or dates not strictly ascending).
     """
     validate_breakers(params)
@@ -91,18 +98,14 @@ def _step(state: LatchState, point: LatchPoint, params: BreakerParams) -> LatchS
     """One point of the replay."""
     known_high = state.hwm if state.hwm is not None else state.peak  # older latches: the peak
     hwm = point.nav if known_high is None else max(known_high, point.nav)
-    state = replace(state, hwm=hwm)
+    # a book that ever reaches the cap is terminal, whatever its status: sticky
+    terminal = state.terminal or total_drawdown_reached(1 - point.nav / hwm, params)
+    state = replace(state, hwm=hwm, terminal=terminal)
     if state.status is LatchStatus.ARMED:
         peak = point.nav if state.peak is None else max(state.peak, point.nav)
-        capped = total_drawdown_reached(1 - point.nav / hwm, params)
-        if capped or drawdown_reached(1 - point.nav / peak, params):
+        if terminal or drawdown_reached(1 - point.nav / peak, params):
             return replace(
-                state,
-                status=LatchStatus.LATCHED,
-                trip_date=point.date,
-                flat_date=None,
-                peak=peak,
-                terminal=capped,
+                state, status=LatchStatus.LATCHED, trip_date=point.date, flat_date=None, peak=peak
             )
         return replace(state, peak=peak)
     if state.flat_date is None:
@@ -110,11 +113,9 @@ def _step(state: LatchState, point: LatchPoint, params: BreakerParams) -> LatchS
         if point.is_flat and point.date > tripped:
             return replace(state, flat_date=point.date)
         return state
-    if point.date >= state.flat_date + timedelta(days=params.rearm_after_days):
-        if state.terminal or total_drawdown_reached(1 - point.nav / hwm, params):
-            return replace(state, terminal=True)  # the cap holds the latch for good
+    if not terminal and point.date >= state.flat_date + timedelta(days=params.rearm_after_days):
         return replace(state, status=LatchStatus.ARMED, peak=point.nav, rearm_date=point.date)
-    return state
+    return state  # a terminal latch never re-arms
 
 
 def check_breakers(

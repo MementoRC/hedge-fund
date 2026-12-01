@@ -7,8 +7,9 @@ import math
 import pandas as pd
 
 from hedge_fund.domain.portfolio import TargetPortfolio
-from hedge_fund.domain.risk import LatchPoint, LatchState, NavHistory, RiskVerdict
+from hedge_fund.domain.risk import LatchPoint, LatchState, NavHistory, RiskFit, RiskVerdict
 from hedge_fund.domain.snapshot import PriceSnapshot
+from hedge_fund.engine.portfolio.fit_limits import DEFAULT_MARGIN, fit_to_risk_limits
 from hedge_fund.engine.portfolio.risk_model import DEFAULT_RISK, RiskParams, validate_risk_params
 from hedge_fund.engine.risk.breakers import (
     DEFAULT_BREAKERS,
@@ -71,6 +72,31 @@ def assess_portfolio(
         breakdown = empty_breakdown()
     violations = check_exposures(target, limits=limits) + check_risk(breakdown, limits=limits)
     return assess(target.as_of, violations, breakdown, state)
+
+
+def fit_portfolio(
+    target: TargetPortfolio,
+    snapshot: PriceSnapshot,
+    benchmark: pd.Series,
+    *,
+    limits: RiskLimits = DEFAULT_LIMITS,
+    risk: RiskParams = DEFAULT_RISK,
+    margin: float = DEFAULT_MARGIN,
+) -> tuple[TargetPortfolio, RiskFit]:
+    """``target`` scaled down to the ``vol`` and ``name_risk`` limits before the risk check.
+
+    Fits the same factor model ``assess_portfolio`` fits, so the two measure alike; the
+    verdict stays the backstop. Raises ValueError on the inputs ``assess_portfolio`` rejects
+    (without the NAV ones) and on invalid limits, risk params or margin.
+    """
+    benchmark = naive_dates(benchmark)
+    validate_book_inputs(target, snapshot, benchmark, ())
+    validate_limits(limits)
+    validate_risk_params(risk)
+    if not target.positions:
+        return target, RiskFit(scale=1.0, clipped=(), fits=True)
+    model = fit_factor_model(snapshot.closes, benchmark, snapshot.sectors, params=risk)
+    return fit_to_risk_limits(target, model, limits=limits, margin=margin)
 
 
 def validate_book_inputs(

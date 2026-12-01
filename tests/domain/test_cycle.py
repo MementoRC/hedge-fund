@@ -7,7 +7,7 @@ from datetime import UTC, date, datetime
 
 import pytest
 
-from hedge_fund.domain.cycle import CycleOptions, CycleOutcome, CycleReport
+from hedge_fund.domain.cycle import HALT_OUTCOMES, CycleOptions, CycleOutcome, CycleReport
 
 REPORT = CycleReport(
     as_of=date(2026, 9, 30),
@@ -56,6 +56,16 @@ def test_outcome_values() -> None:
     ]
 
 
+def test_halt_outcomes_are_the_breaker_and_preflight_halts_not_vetoes() -> None:
+    expected = {
+        CycleOutcome.HALTED_PREFLIGHT,
+        CycleOutcome.FLATTENED_BREAKER,
+        CycleOutcome.HALTED_COOLDOWN,
+    }
+    assert set(HALT_OUTCOMES) == expected
+    assert CycleOutcome.BLOCKED not in HALT_OUTCOMES
+
+
 def test_report_compares_by_value() -> None:
     assert dataclasses.replace(REPORT) == REPORT
     assert dataclasses.replace(REPORT, failed_stage="data") != REPORT
@@ -86,6 +96,7 @@ def test_report_field_order() -> None:
         "budget",
         "spend",
         "risk_fit",
+        "terminal",
     ]
 
 

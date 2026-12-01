@@ -10,7 +10,15 @@ import pytest
 
 from hedge_fund.domain.portfolio import TargetPortfolio
 from hedge_fund.domain.research import NameResearch, ResearchResult, Verdict
-from hedge_fund.domain.risk import BreakerState, LatchPoint, NavPoint, RiskFit, RiskVerdict
+from hedge_fund.domain.risk import (
+    BreakerState,
+    LatchPoint,
+    LatchState,
+    LatchStatus,
+    NavPoint,
+    RiskFit,
+    RiskVerdict,
+)
 from hedge_fund.domain.shortlist import Candidate, Side
 from hedge_fund.engine.portfolio.risk_model import RiskParams
 from hedge_fund.engine.risk.breakers import BreakerParams, drawdown_latch
@@ -250,6 +258,23 @@ def test_flat_benchmark_propagates_the_factor_model_error() -> None:
     flat = pd.Series(400.0, index=SNAPSHOT.closes.index)
     with pytest.raises(ValueError, match="zero variance"):
         assess_portfolio(_book(), SNAPSHOT, flat)
+
+
+def test_a_still_latched_latch_halts() -> None:
+    # NAV never breaches, so a fresh replay (no latch) would not halt: only the latch can.
+    nav = (NavPoint(AS_OF - timedelta(days=1), 100.0), NavPoint(AS_OF, 100.0))
+    latched = LatchState(
+        status=LatchStatus.LATCHED,
+        trip_date=AS_OF - timedelta(days=39),
+        flat_date=None,
+        peak=100.0,
+        rearm_date=None,
+    )
+    verdict = _assess(_empty(), nav=nav, latch=latched)
+    assert verdict.halt is True
+    assert verdict.approved is False
+    assert verdict.breakers.drawdown_tripped is True
+    assert _assess(_empty(), nav=nav).halt is False  # same inputs, no latch: not halted
 
 
 def test_a_rearmed_latch_does_not_halt_below_the_all_time_peak() -> None:

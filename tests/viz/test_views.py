@@ -11,7 +11,7 @@ from hedge_fund.domain.approval import ApprovalDecision, ApprovalStatus
 from hedge_fund.domain.attribution import AttributeOutcome, AttributionReport, AttributionTotals
 from hedge_fund.domain.backtest import BacktestReport, SimCosts
 from hedge_fund.domain.cost import BudgetPlan, Estimate, EstimateSource, Spend
-from hedge_fund.domain.cycle import CycleOutcome
+from hedge_fund.domain.cycle import HALT_OUTCOMES, CycleOutcome
 from hedge_fund.domain.orders import Order, OrderAction, OrderPlan
 from hedge_fund.domain.research import NameResearch, Rating, ResearchResult, RunRecord, Verdict
 from hedge_fund.domain.risk import BreakerState, NavHistory, RiskBreakdown, RiskVerdict, Violation
@@ -673,7 +673,7 @@ def test_the_funnel_counts_researched_names_and_the_row_carries_halt_and_error()
     assert row.error == "RuntimeError: boom"
 
 
-@pytest.mark.parametrize("outcome", [CycleOutcome.FLATTENED_BREAKER, CycleOutcome.HALTED_COOLDOWN])
+@pytest.mark.parametrize("outcome", sorted(HALT_OUTCOMES))
 def test_a_breaker_cycle_without_a_verdict_is_halted(outcome: CycleOutcome) -> None:
     [row] = cycle_view((make_cycle(DAY0, outcome=outcome),)).rows
     assert row.halted is True

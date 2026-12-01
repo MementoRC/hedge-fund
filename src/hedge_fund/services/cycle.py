@@ -28,6 +28,7 @@ from hedge_fund.domain.risk import LatchState, LatchStatus, NavHistory, RiskFit,
 from hedge_fund.domain.shortlist import Shortlist
 from hedge_fund.domain.snapshot import PriceSnapshot
 from hedge_fund.engine.account import latch_points, nav_history
+from hedge_fund.engine.account.history import since_reset
 from hedge_fund.engine.cost import check_budget, estimate, history_costs, spend
 from hedge_fund.engine.cost import plan as plan_budget
 from hedge_fund.engine.dates import previous_weekday
@@ -68,6 +69,7 @@ from hedge_fund.engine.risk.limits import DEFAULT_LIMITS, RiskLimits
 from hedge_fund.engine.shortlist.select import DEFAULT_SHORTLIST, ShortlistParams, shortlist
 from hedge_fund.ports.account import SnapshotStore
 from hedge_fund.ports.approval import ApprovalGate
+from hedge_fund.ports.breaker import BreakerResetStore
 from hedge_fund.ports.broker import Broker, OrderDataError
 from hedge_fund.ports.cycle import CycleReportStore
 from hedge_fund.ports.data import DataProvider
@@ -159,6 +161,7 @@ class CycleDeps:
     report_store: CycleReportStore
     params: CycleParams = CycleParams()
     price_table: PriceTable = field(default_factory=PriceTable)
+    reset_store: BreakerResetStore | None = None
 
 
 @dataclass
@@ -186,6 +189,7 @@ class _Run:
     budget: BudgetPlan | None = None
     spend: Spend | None = None
     risk_fit: RiskFit | None = None
+    terminal: bool = False
 
     def report(self, outcome: CycleOutcome, error: BaseException | None) -> CycleReport:
         """The report so far; ``failed_stage`` and ``error`` only when ``error`` is set."""
@@ -213,6 +217,7 @@ class _Run:
             budget=self.budget,
             spend=self.spend,
             risk_fit=self.risk_fit,
+            terminal=self.terminal,
         )
 
 
@@ -280,7 +285,9 @@ def _cycle(
 
     A LATCHED drawdown latch replaces steps 4-12: a book that is not flat is flattened
     (FLATTENED_BREAKER), a flat one cools down (HALTED_COOLDOWN). The daily-loss breaker
-    halts (HALTED_PREFLIGHT) only while ARMED.
+    halts (HALTED_PREFLIGHT) only while ARMED. A terminal latch (``run.terminal``, reported)
+    stays LATCHED until a human ``breaker reset``: the replay then starts at the latest reset
+    date (``deps.reset_store``), so the all-time high, the peak and the terminal flag restart.
     """
     _check_live(run.as_of, today)
     _check_not_a_moving_read(run.as_of, today, run.started_at)
@@ -293,13 +300,15 @@ def _cycle(
     if not options.dry_run:
         deps.snapshot_store.save(current)
     run.stage = "nav"
-    snapshots = (*deps.snapshot_store.snapshots(), current)
+    reset = None if deps.reset_store is None else deps.reset_store.latest()
+    snapshots = since_reset((*deps.snapshot_store.snapshots(), current), reset, as_of=run.as_of)
     nav = nav_history(snapshots, as_of=run.as_of)
     points = latch_points(snapshots, as_of=run.as_of)
     run.stage = "preflight"
     latch = drawdown_latch(points, params=deps.params.breakers)
     state = check_breakers(nav, latch, params=deps.params.breakers)
     if latch.status is LatchStatus.LATCHED:
+        run.terminal = latch.terminal
         return _flatten_or_cool_down(deps, run, current, options=options, now=now)
     if state.daily_tripped:
         return CycleOutcome.HALTED_PREFLIGHT

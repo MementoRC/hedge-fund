@@ -193,9 +193,10 @@ def test_a_normal_cooldown_does_not_exceed_the_default_halt_limit():
     # A 28-day cooldown spans one or two monthly cycles: well under the limit of 6.
     reports = tuple(_Facts(o) for o in (OK, F, C, C, OK))
     result = honesty(reports, (), CURVE, flagged=(), points=make_points(CURVE))
-    assert result.max_halt_streak == 2
+    assert result.max_halt_streak == 3
     assert (result.halt_streak_limit, result.halt_streak_exceeded) == (6, False)
 
 
-def test_cooldown_cycles_count_as_halts_and_a_flatten_does_not():
-    assert longest_halt_streak((H, C, C, F, C)) == 3
+def test_a_flatten_counts_as_a_halt_in_the_streak():
+    assert longest_halt_streak((H, C, C, F, C)) == 5
+    assert longest_halt_streak((OK, F, C, C, OK)) == 3

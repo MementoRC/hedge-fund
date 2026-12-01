@@ -167,6 +167,7 @@ REPORT = CycleReport(
     ),
     spend=Spend(total=1.5, runs=1, unknown_runs=0, usage=(USAGE,), over_budget=False),
     risk_fit=RiskFit(scale=0.9, clipped=("AAPL",), fits=True),
+    terminal=True,
 )
 
 ORDER_JSON = {
@@ -270,6 +271,7 @@ EXPECTED: dict[str, Any] = {
             "drawdown": 0.02,
             "daily_tripped": False,
             "drawdown_tripped": False,
+            "terminal": False,
         },
     },
     "order_prices": {"AAPL": [100.5, "2026-09-30"], "XOM": [110.25, "2026-09-29"]},
@@ -320,6 +322,7 @@ EXPECTED: dict[str, Any] = {
         "over_budget": False,
     },
     "risk_fit": {"scale": 0.9, "clipped": ["AAPL"], "fits": True},
+    "terminal": True,
 }
 
 
@@ -424,6 +427,34 @@ def test_load_all_reads_back_what_save_wrote(tmp_path: Path) -> None:
     [loaded] = load.reports
     assert jsonable(loaded) == jsonable(REPORT)  # REPORT holds NaN: compare the JSON form
     assert load.unreadable == {}
+
+
+def test_a_report_written_before_the_terminal_latch_loads_as_not_terminal(tmp_path: Path) -> None:
+    store: CycleReportStore = JsonCycleReportStore(tmp_path)
+    store.save(REPORT)
+    [path] = _runs(tmp_path)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    del data["verdict"]["breakers"]["terminal"]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    [loaded] = store.load_all().reports
+    assert loaded.verdict is not None
+    assert loaded.verdict.breakers.terminal is False
+
+
+def test_the_terminal_flag_round_trips_and_a_report_without_it_loads_as_false(
+    tmp_path: Path,
+) -> None:
+    store: CycleReportStore = JsonCycleReportStore(tmp_path)
+    store.save(REPORT)
+    [path] = _runs(tmp_path)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["terminal"] is True
+    assert store.load_all().reports[0].terminal is True
+    del data["terminal"]  # a report saved before the terminal latch
+    path.write_text(json.dumps(data), encoding="utf-8")
+    load = store.load_all()
+    assert load.unreadable == {}
+    assert load.reports[0].terminal is False
 
 
 def test_load_all_sorts_by_started_at(tmp_path: Path) -> None:

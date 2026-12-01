@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import datetime
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 
 
@@ -44,6 +44,12 @@ class LatchState:
     and ``flat_date`` belong to the latest trip: the trip date, and the first flat point
     strictly after it (None until there is one). ``rearm_date`` is the latest re-arm (None
     before the first). While LATCHED, ``trip_date`` is always set.
+
+    ``hwm`` is the all-time high NAV, never re-based at a re-arm (None on a latch that predates
+    it, which reads as ``peak``; excluded from equality so a state compares by its trip
+    history). ``terminal`` is set once the drawdown from ``hwm`` reaches the total cap: the
+    latch then stays LATCHED for good (status stays LATCHED so the flatten and cooldown paths
+    apply unchanged) and only a human reset clears it.
     """
 
     status: LatchStatus
@@ -51,6 +57,8 @@ class LatchState:
     flat_date: datetime.date | None
     peak: float | None
     rearm_date: datetime.date | None
+    hwm: float | None = field(default=None, compare=False)
+    terminal: bool = False
 
 
 @dataclass(frozen=True)
@@ -105,13 +113,15 @@ class BreakerState:
     """Circuit breakers at the latest NAV point; ``daily_loss`` is the signed last return.
 
     ``drawdown`` is measured from the drawdown latch's peak (the peak since its last re-arm),
-    and ``drawdown_tripped`` is True while the latch is LATCHED.
+    and ``drawdown_tripped`` is True while the latch is LATCHED. ``terminal`` is True when that
+    latch is terminal (the total drawdown cap was reached): it never re-arms by itself.
     """
 
     daily_loss: float
     drawdown: float
     daily_tripped: bool
     drawdown_tripped: bool
+    terminal: bool = False
 
 
 @dataclass(frozen=True)

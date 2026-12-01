@@ -56,6 +56,12 @@ class CycleOutcome(StrEnum):
     INTERRUPTED = "interrupted"
 
 
+# Cycles where the book is not trading because of a breaker/preflight halt (BLOCKED is no halt).
+HALT_OUTCOMES: frozenset[CycleOutcome] = frozenset(
+    {CycleOutcome.HALTED_PREFLIGHT, CycleOutcome.FLATTENED_BREAKER, CycleOutcome.HALTED_COOLDOWN}
+)
+
+
 @dataclass(frozen=True)
 class CycleReport:
     """Audit record of one cycle; fields not reached are None, ``{}``, False or ``()``.
@@ -68,8 +74,10 @@ class CycleReport:
     pre-research plan (None without a budget, or when stored research was reused); ``spend``
     covers the research runs this cycle made (None until research finished). ``risk_fit``
     records the scale-down applied to ``target`` before the risk check (None when it is off
-    or not reached; older reports lack it). ``target`` is then the adjusted book. Not
-    validated.
+    or not reached; older reports lack it). ``target`` is then the adjusted book.
+    ``terminal`` is True when the cycle ran against a terminal drawdown latch (the total
+    cap was reached; a human ``breaker reset`` is needed); False for every other cycle and
+    for reports written before it existed. Not validated.
     """
 
     as_of: date
@@ -95,3 +103,4 @@ class CycleReport:
     budget: BudgetPlan | None = None
     spend: Spend | None = None
     risk_fit: RiskFit | None = None
+    terminal: bool = False

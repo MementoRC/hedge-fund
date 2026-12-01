@@ -18,7 +18,7 @@ from hedge_fund.domain.account import AccountSnapshot
 from hedge_fund.domain.approval import ApprovalStatus
 from hedge_fund.domain.attribution import AttributeOutcome, AttributionReport, AttributionTotals
 from hedge_fund.domain.backtest import BacktestReport, Performance
-from hedge_fund.domain.cycle import CycleOutcome, CycleReport
+from hedge_fund.domain.cycle import HALT_OUTCOMES, CycleOutcome, CycleReport
 from hedge_fund.domain.portfolio import TargetPortfolio
 from hedge_fund.domain.research import ResearchResult, Verdict
 from hedge_fund.domain.risk import NavHistory, NavPoint
@@ -404,9 +404,6 @@ def _funnel(report: CycleReport) -> Funnel:
     )
 
 
-_BREAKER_OUTCOMES = frozenset({CycleOutcome.FLATTENED_BREAKER, CycleOutcome.HALTED_COOLDOWN})
-
-
 def _cycle_row(report: CycleReport) -> CycleRow:
     verdict = report.verdict
     return CycleRow(
@@ -417,7 +414,7 @@ def _cycle_row(report: CycleReport) -> CycleRow:
         vetoes=()
         if verdict is None
         else tuple(f"{v.check}: {v.detail}" for v in verdict.violations),
-        halted=report.outcome in _BREAKER_OUTCOMES or (verdict is not None and verdict.halt),
+        halted=report.outcome in HALT_OUTCOMES or (verdict is not None and verdict.halt),
         approval=None if report.decision is None else report.decision.status,
         budget=None if report.budget is None else report.budget.budget,
         spent=None if report.spend is None else report.spend.total,

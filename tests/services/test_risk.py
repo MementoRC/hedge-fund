@@ -10,7 +10,14 @@ import pytest
 
 from hedge_fund.domain.portfolio import TargetPortfolio
 from hedge_fund.domain.research import NameResearch, ResearchResult, Verdict
-from hedge_fund.domain.risk import BreakerState, LatchPoint, NavPoint, RiskVerdict
+from hedge_fund.domain.risk import (
+    BreakerState,
+    LatchPoint,
+    LatchState,
+    LatchStatus,
+    NavPoint,
+    RiskVerdict,
+)
 from hedge_fund.domain.shortlist import Candidate, Side
 from hedge_fund.engine.portfolio.risk_model import RiskParams
 from hedge_fund.engine.risk.breakers import BreakerParams, drawdown_latch
@@ -218,15 +225,20 @@ def test_flat_benchmark_propagates_the_factor_model_error() -> None:
 
 
 def test_a_still_latched_latch_halts() -> None:
-    # Tripped 39 days ago and never flat since: the explicit latch stays LATCHED.
-    points = tuple(
-        LatchPoint(AS_OF - timedelta(days=ago), nav, False)
-        for ago, nav in ((40, 100.0), (39, 90.0), (1, 90.0), (0, 90.0))
+    # NAV never breaches, so a fresh replay (no latch) would not halt: only the latch can.
+    nav = (NavPoint(AS_OF - timedelta(days=1), 100.0), NavPoint(AS_OF, 100.0))
+    latched = LatchState(
+        status=LatchStatus.LATCHED,
+        trip_date=AS_OF - timedelta(days=39),
+        flat_date=None,
+        peak=100.0,
+        rearm_date=None,
     )
-    nav = tuple(NavPoint(p.date, p.nav) for p in points)
-    verdict = _assess(_empty(), nav=nav, latch=drawdown_latch(points))
+    verdict = _assess(_empty(), nav=nav, latch=latched)
     assert verdict.halt is True
     assert verdict.approved is False
+    assert verdict.breakers.drawdown_tripped is True
+    assert _assess(_empty(), nav=nav).halt is False  # same inputs, no latch: not halted
 
 
 def test_a_rearmed_latch_does_not_halt_below_the_all_time_peak() -> None:

@@ -160,7 +160,8 @@ _VERIFY_EXIT: Mapping[VerifyOutcome, int] = {
     VerifyOutcome.FAILED: 1,
 }
 _OVER_BUDGET: Mapping[bool | None, str] = {None: "n/a", True: "yes", False: "no"}
-_BREAKER_VERDICTS: Mapping[CycleOutcome, str] = {
+_HALT_VERDICTS: Mapping[CycleOutcome, str] = {  # one label per member of HALT_OUTCOMES
+    CycleOutcome.HALTED_PREFLIGHT: "halted, preflight",
     CycleOutcome.FLATTENED_BREAKER: "halted, flattened (breaker)",
     CycleOutcome.HALTED_COOLDOWN: "halted, cooling down",
 }
@@ -923,11 +924,11 @@ def _summary(report: CycleReport, runs: Path) -> str:
     if report.shortlist is not None:
         lines.append(f"shortlist: {len(report.shortlist.candidates)} candidates")
     lines += _research_lines(report)
-    breaker = _BREAKER_VERDICTS.get(report.outcome)
-    if breaker is not None:  # the latch's own action: no verdict was computed
-        lines.append(f"verdict: {breaker}")
-    elif report.verdict is not None:
+    halt = _HALT_VERDICTS.get(report.outcome)
+    if report.verdict is not None:
         lines.append(f"verdict: {_verdict_line(report.verdict)}")
+    elif halt is not None:  # a halt's own action: no verdict was computed
+        lines.append(f"verdict: {halt}")
     if report.plan is not None:
         lines.append(f"orders: {len(report.plan.orders)}")
     if report.execution is not None:

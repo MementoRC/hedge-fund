@@ -23,7 +23,7 @@ from hedge_fund.adapters.data.fred_provider import FredProvider
 from hedge_fund.adapters.research.store import JsonResearchStore
 from hedge_fund.adapters.research.tradingagents import TradingAgentsResearcher
 from hedge_fund.domain.cost import BudgetPlan, Estimate, EstimateSource, PriceTable, Spend
-from hedge_fund.domain.cycle import CycleOptions, CycleOutcome, CycleReport
+from hedge_fund.domain.cycle import HALT_OUTCOMES, CycleOptions, CycleOutcome, CycleReport
 from hedge_fund.domain.execution import ExecutionReport, OrderRequest, SubmitResult, SubmitStatus
 from hedge_fund.domain.orders import Order, OrderAction
 from hedge_fund.domain.research import NameResearch, ResearchResult, RunRecord, Verdict
@@ -316,6 +316,10 @@ def test_the_summary_names_the_verdict(
     assert line in _invoke().stdout.splitlines()
 
 
+def test_every_halt_outcome_has_a_label() -> None:
+    assert set(cli._HALT_VERDICTS) == HALT_OUTCOMES
+
+
 @pytest.mark.parametrize(
     ("outcome", "line"),
     [
@@ -323,6 +327,7 @@ def test_the_summary_names_the_verdict(
             CycleOutcome.FLATTENED_BREAKER, "verdict: halted, flattened (breaker)", id="flatten"
         ),
         pytest.param(CycleOutcome.HALTED_COOLDOWN, "verdict: halted, cooling down", id="cooldown"),
+        pytest.param(CycleOutcome.HALTED_PREFLIGHT, "verdict: halted, preflight", id="preflight"),
     ],
 )
 def test_the_summary_names_a_breaker_cycle_as_halted(

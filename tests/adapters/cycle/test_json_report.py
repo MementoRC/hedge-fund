@@ -166,6 +166,7 @@ REPORT = CycleReport(
         reasons=("k 3→2: 40×3×$0.80=$96.00 > $80.00",),
     ),
     spend=Spend(total=1.5, runs=1, unknown_runs=0, usage=(USAGE,), over_budget=False),
+    terminal=True,
 )
 
 ORDER_JSON = {
@@ -319,6 +320,7 @@ EXPECTED: dict[str, Any] = {
         "usage": [USAGE_JSON],
         "over_budget": False,
     },
+    "terminal": True,
 }
 
 
@@ -435,6 +437,22 @@ def test_a_report_written_before_the_terminal_latch_loads_as_not_terminal(tmp_pa
     [loaded] = store.load_all().reports
     assert loaded.verdict is not None
     assert loaded.verdict.breakers.terminal is False
+
+
+def test_the_terminal_flag_round_trips_and_a_report_without_it_loads_as_false(
+    tmp_path: Path,
+) -> None:
+    store: CycleReportStore = JsonCycleReportStore(tmp_path)
+    store.save(REPORT)
+    [path] = _runs(tmp_path)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["terminal"] is True
+    assert store.load_all().reports[0].terminal is True
+    del data["terminal"]  # a report saved before the terminal latch
+    path.write_text(json.dumps(data), encoding="utf-8")
+    load = store.load_all()
+    assert load.unreadable == {}
+    assert load.reports[0].terminal is False
 
 
 def test_load_all_sorts_by_started_at(tmp_path: Path) -> None:

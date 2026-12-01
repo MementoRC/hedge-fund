@@ -68,6 +68,7 @@ from tests.fakes import (
     FakeFundamentalsProvider,
     FakeMacroProvider,
     FakeProvider,
+    InMemoryBreakerResetStore,
     InMemoryReportStore,
     InMemorySnapshotStore,
     ScriptedApprovalGate,
@@ -277,6 +278,96 @@ def test_a_rearmed_latch_passes_the_preflight() -> None:
     assert report.verdict.breakers.drawdown == 0.0
     assert report.plan is not None
     assert report.plan.blocked is None
+
+
+# --- the terminal latch and the human reset ----------------------------------------------
+
+
+def _terminal_store(*, high_on: int = 2, reads_from: int | None = None) -> InMemorySnapshotStore:
+    """A flat book 1,400,000 ``high_on`` days ago, 1,000,000 yesterday: 28.6% under the high."""
+    reads = [_read(AS_OF - timedelta(days=high_on), 1_400_000.0)]
+    if reads_from is not None:
+        reads.insert(0, _read(AS_OF - timedelta(days=reads_from), 2_000_000.0))
+    reads.append(_read(AS_OF - timedelta(days=1), EQUITY))
+    return InMemorySnapshotStore(reads)
+
+
+def test_a_terminal_latch_marks_the_cooldown_report() -> None:
+    world = World(snapshot_store=_terminal_store())
+    report = _run(world)
+    assert report.outcome is CycleOutcome.HALTED_COOLDOWN
+    assert report.terminal is True
+
+
+def test_a_terminal_latch_marks_the_flatten_report() -> None:
+    held = [
+        dataclasses.replace(_read(AS_OF - timedelta(days=2), 1_400_000.0), holdings=LONG_SHORT),
+        dataclasses.replace(_read(AS_OF - timedelta(days=1), EQUITY), holdings=LONG_SHORT),
+    ]
+    world = World(
+        broker=ScriptedBroker(holdings=LONG_SHORT), snapshot_store=InMemorySnapshotStore(held)
+    )
+    report = _run(world)
+    assert report.outcome is CycleOutcome.FLATTENED_BREAKER
+    assert report.terminal is True
+
+
+def test_an_ordinary_cooldown_is_not_marked_terminal() -> None:
+    reads = [_read(AS_OF - timedelta(days=2), 1_090_000.0), _read(AS_OF - timedelta(1), EQUITY)]
+    report = _run(World(snapshot_store=InMemorySnapshotStore(reads)))
+    assert report.outcome is CycleOutcome.HALTED_COOLDOWN
+    assert report.terminal is False
+
+
+def test_a_cycle_that_is_not_latched_is_not_terminal() -> None:
+    report = _run(World(), options=DRY)
+    assert report.terminal is False
+
+
+def test_a_reset_after_a_terminal_latch_rearms_and_trades() -> None:
+    reset = InMemoryBreakerResetStore([AS_OF - timedelta(days=1)])
+    world = World(snapshot_store=_terminal_store(), reset_store=reset)
+    report = _run(world, options=DRY)
+    assert report.outcome is CycleOutcome.DRY_RUN
+    assert report.terminal is False
+    assert report.verdict is not None
+    assert report.verdict.halt is False
+    assert report.verdict.breakers.terminal is False
+    assert report.plan is not None
+
+
+def test_a_reset_before_a_later_breach_does_not_prevent_a_new_terminal_trip() -> None:
+    # Reset three days ago; the book then fell from 1,400,000 (two days ago) to 1,000,000.
+    store = _terminal_store(high_on=2, reads_from=6)
+    reset = InMemoryBreakerResetStore([AS_OF - timedelta(days=3)])
+    report = _run(World(snapshot_store=store, reset_store=reset))
+    assert report.outcome is CycleOutcome.HALTED_COOLDOWN
+    assert report.terminal is True
+
+
+def test_the_reset_ignores_snapshots_dated_before_it() -> None:
+    # Without the reset the 2,000,000 read six days ago would make the high; with it, the
+    # high is 1,400,000 two days ago and the 28.6% drop is still terminal.
+    store = _terminal_store(high_on=2, reads_from=6)
+    reset = InMemoryBreakerResetStore([AS_OF - timedelta(days=3)])
+    world = World(snapshot_store=store, reset_store=reset)
+    assert _run(world).terminal is True
+    reset.saved.append((AS_OF - timedelta(days=1), None))  # a newer reset starts at yesterday
+    assert _run(World(snapshot_store=store, reset_store=reset), options=DRY).terminal is False
+
+
+def test_a_reset_dated_after_as_of_is_not_in_force() -> None:
+    reset = InMemoryBreakerResetStore([AS_OF + timedelta(days=1)])
+    report = _run(World(snapshot_store=_terminal_store(), reset_store=reset))
+    assert report.outcome is CycleOutcome.HALTED_COOLDOWN
+    assert report.terminal is True
+
+
+def test_without_a_reset_record_the_terminal_latch_is_unchanged() -> None:
+    world = World(snapshot_store=_terminal_store(), reset_store=InMemoryBreakerResetStore())
+    report = _run(world)
+    assert report.outcome is CycleOutcome.HALTED_COOLDOWN
+    assert report.terminal is True
 
 
 # --- the drawdown latch: flatten and cooldown ---------------------------------------------

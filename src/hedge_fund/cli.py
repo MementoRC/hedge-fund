@@ -25,7 +25,7 @@ from typing import Annotated, NoReturn
 
 import typer
 
-from hedge_fund.adapters.account import JsonSnapshotStore
+from hedge_fund.adapters.account import JsonBreakerResetStore, JsonSnapshotStore
 from hedge_fund.adapters.approval import ConsoleApprovalGate
 from hedge_fund.adapters.approval.auto import AutoApprovalGate
 from hedge_fund.adapters.attribution import JsonAttributionReportStore
@@ -164,6 +164,11 @@ _BREAKER_VERDICTS: Mapping[CycleOutcome, str] = {
     CycleOutcome.FLATTENED_BREAKER: "halted, flattened (breaker)",
     CycleOutcome.HALTED_COOLDOWN: "halted, cooling down",
 }
+_TERMINAL_HINT = "terminal drawdown latch, needs `hedge-fund breaker reset`"
+_TERMINAL_VERDICTS: Mapping[CycleOutcome, str] = {
+    CycleOutcome.FLATTENED_BREAKER: f"halted, flattened ({_TERMINAL_HINT})",
+    CycleOutcome.HALTED_COOLDOWN: f"halted, cooling down ({_TERMINAL_HINT})",
+}
 
 app = typer.Typer(add_completion=False)
 backtest_app = typer.Typer(add_completion=False, help="Offline backtest of the quant core.")
@@ -172,6 +177,8 @@ demo_app = typer.Typer(add_completion=False, help="The synthetic demo world.")
 app.add_typer(demo_app, name="demo")
 site_app = typer.Typer(add_completion=False, help="The generated result pages of the MkDocs site.")
 app.add_typer(site_app, name="site")
+breaker_app = typer.Typer(add_completion=False, help="The drawdown circuit breaker.")
+app.add_typer(breaker_app, name="breaker")
 
 
 @app.callback()
@@ -206,6 +213,7 @@ def build_deps(root: Path, prices: Path) -> CycleDeps:
         gate=ConsoleApprovalGate(),
         report_store=JsonCycleReportStore(root),
         price_table=price_table,
+        reset_store=JsonBreakerResetStore(root),
     )
 
 
@@ -371,6 +379,36 @@ def cycle(
         _fail(f"{type(exc).__name__}: {exc}; the partial report is under {runs}", exc)
     typer.echo(_summary(report, runs))
     raise typer.Exit(_exit_code(report))
+
+
+@breaker_app.command("reset")
+def breaker_reset(
+    at: Annotated[
+        datetime | None,
+        typer.Option(
+            "--at",
+            formats=["%Y-%m-%d"],
+            help="Reset date. Default: today in New York. Not after today.",
+        ),
+    ] = None,
+    root: Annotated[Path, typer.Option("--root", help="Data root.")] = Path("data"),
+) -> None:
+    """Re-arm the drawdown latch, terminal or not, from a date: record "breaker reset at <date>".
+
+    The next cycle replays the account's NAV only from that date onward, so the all-time high,
+    the peak and the terminal flag all restart there. Run it only after reviewing why the
+    book reached the total drawdown cap. Exit 1 when the record cannot be written.
+    """
+    moment = clock()
+    today = moment.astimezone(MARKET_TZ).date()
+    day = today if at is None else at.date()
+    if day > today:
+        raise typer.BadParameter(f"{day} is after today ({today})", param_hint="--at")
+    try:
+        JsonBreakerResetStore(root).record(day, recorded_at=moment)
+    except Exception as exc:
+        _fail(f"cannot record the breaker reset: {type(exc).__name__}: {exc}", exc)
+    typer.echo(f"breaker reset at {day}: the next cycle replays NAV from {day}")
 
 
 @app.command()
@@ -923,7 +961,8 @@ def _summary(report: CycleReport, runs: Path) -> str:
     if report.shortlist is not None:
         lines.append(f"shortlist: {len(report.shortlist.candidates)} candidates")
     lines += _research_lines(report)
-    breaker = _BREAKER_VERDICTS.get(report.outcome)
+    verdicts = _TERMINAL_VERDICTS if report.terminal else _BREAKER_VERDICTS
+    breaker = verdicts.get(report.outcome)
     if breaker is not None:  # the latch's own action: no verdict was computed
         lines.append(f"verdict: {breaker}")
     elif report.verdict is not None:
@@ -981,7 +1020,7 @@ def _spend_line(spend: Spend) -> str:
 def _verdict_line(verdict: RiskVerdict) -> str:
     if verdict.halt:
         if verdict.breakers.terminal:
-            return "halted (terminal drawdown latch, needs a human reset)"
+            return f"halted ({_TERMINAL_HINT})"
         return "halted"
     if verdict.approved:
         return "approved"

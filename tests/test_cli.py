@@ -316,6 +316,18 @@ def test_the_summary_names_the_verdict(
     assert line in _invoke().stdout.splitlines()
 
 
+def test_the_summary_says_when_the_drawdown_latch_is_terminal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    breakdown = RiskBreakdown(0.0, 0.0, 0.0, 0.0, {}, {}, ())
+    breakers = BreakerState(0.0, 0.21, daily_tripped=False, drawdown_tripped=True, terminal=True)
+    verdict = RiskVerdict(AS_OF, False, True, (), breakdown, breakers)
+    _canned(monkeypatch, dataclasses.replace(BASE, verdict=verdict))
+    assert "verdict: halted (terminal drawdown latch, needs a human reset)" in (
+        _invoke().stdout.splitlines()
+    )
+
+
 @pytest.mark.parametrize(
     ("outcome", "line"),
     [

@@ -980,6 +980,8 @@ def _spend_line(spend: Spend) -> str:
 
 def _verdict_line(verdict: RiskVerdict) -> str:
     if verdict.halt:
+        if verdict.breakers.terminal:
+            return "halted (terminal drawdown latch, needs a human reset)"
         return "halted"
     if verdict.approved:
         return "approved"

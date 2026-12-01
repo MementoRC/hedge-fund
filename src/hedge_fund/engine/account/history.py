@@ -40,6 +40,21 @@ def latch_points(snapshots: Iterable[AccountSnapshot], *, as_of: date) -> tuple[
     )
 
 
+def since_reset(
+    snapshots: Iterable[AccountSnapshot], reset: date | None, *, as_of: date
+) -> tuple[AccountSnapshot, ...]:
+    """The snapshots a breaker replay starts from after a human reset dated ``reset``.
+
+    A reset on or before ``as_of`` drops every snapshot dated before it, so the all-time high,
+    the peak and the terminal flag all restart from the reset date. No reset, or one dated
+    after ``as_of`` (not in force yet), keeps every snapshot.
+    """
+    kept = tuple(snapshots)
+    if reset is None or reset > as_of:
+        return kept
+    return tuple(snapshot for snapshot in kept if snapshot.as_of >= reset)
+
+
 def _latest_reads(
     snapshots: Iterable[AccountSnapshot], as_of: date
 ) -> list[tuple[date, AccountSnapshot]]:

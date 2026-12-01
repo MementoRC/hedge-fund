@@ -144,6 +144,43 @@ def test_a_legacy_summary_reports_its_halt_streak_as_unknown(tmp_path: Path) -> 
     assert loaded.metrics.honesty.halt_streak_limit is None
 
 
+def _stored_without_rule(tmp_path: Path, **honesty_fields: object) -> None:
+    report = _report()
+    honesty = dataclasses.replace(
+        report.metrics.honesty,
+        max_halt_streak=2,
+        halt_streak_exceeded=False,
+        halt_streak_limit=6,
+        **honesty_fields,
+    )
+    report = dataclasses.replace(
+        report, metrics=dataclasses.replace(report.metrics, honesty=honesty)
+    )
+    path = save_backtest_report(tmp_path, report)
+    body = json.loads(path.read_text(encoding="utf-8"))
+    del body["metrics"]["honesty"]["halt_streak_rule"]
+    path.unlink()
+    (tmp_path / "backtest" / "old.json").write_text(json.dumps(body), encoding="utf-8")
+
+
+def test_an_old_rule_streak_with_flattens_is_reported_as_unknown(tmp_path: Path) -> None:
+    _stored_without_rule(tmp_path, flatten_count=1)
+
+    [loaded] = load_backtest_reports(tmp_path).items
+
+    honesty = loaded.metrics.honesty
+    assert (honesty.max_halt_streak, honesty.halt_streak_exceeded) == (None, None)
+    assert honesty.halt_streak_limit is None
+
+
+def test_an_old_rule_streak_without_flattens_is_kept(tmp_path: Path) -> None:
+    _stored_without_rule(tmp_path, flatten_count=0)
+
+    [loaded] = load_backtest_reports(tmp_path).items
+
+    assert loaded.metrics.honesty.max_halt_streak == 2
+
+
 def test_the_round_trip_keeps_the_flatten_and_cooldown_counts(tmp_path: Path) -> None:
     report = _report()
     honesty = dataclasses.replace(report.metrics.honesty, flatten_count=2, cooldown_cycles=3)

@@ -24,7 +24,7 @@ from hedge_fund.adapters.research.store import JsonResearchStore
 from hedge_fund.adapters.research.tradingagents import TradingAgentsResearcher
 from hedge_fund.domain.account import AccountSnapshot
 from hedge_fund.domain.cost import BudgetPlan, Estimate, EstimateSource, PriceTable, Spend
-from hedge_fund.domain.cycle import CycleOptions, CycleOutcome, CycleReport
+from hedge_fund.domain.cycle import HALT_OUTCOMES, CycleOptions, CycleOutcome, CycleReport
 from hedge_fund.domain.execution import ExecutionReport, OrderRequest, SubmitResult, SubmitStatus
 from hedge_fund.domain.orders import Order, OrderAction
 from hedge_fund.domain.research import NameResearch, ResearchResult, RunRecord, Verdict
@@ -334,7 +334,8 @@ def test_the_summary_says_when_the_drawdown_latch_is_terminal(
     [
         pytest.param(
             CycleOutcome.FLATTENED_BREAKER,
-            "verdict: halted, flattened (terminal drawdown latch, needs `hedge-fund breaker reset`)",
+            "verdict: halted, flattened (breaker) "
+            "(terminal drawdown latch, needs `hedge-fund breaker reset`)",
             id="flatten",
         ),
         pytest.param(
@@ -421,6 +422,10 @@ def test_breaker_reset_reports_a_failed_write(
     assert "cannot record the breaker reset" in result.output
 
 
+def test_every_halt_outcome_has_a_label() -> None:
+    assert set(cli._HALT_VERDICTS) == HALT_OUTCOMES
+
+
 @pytest.mark.parametrize(
     ("outcome", "line"),
     [
@@ -428,6 +433,7 @@ def test_breaker_reset_reports_a_failed_write(
             CycleOutcome.FLATTENED_BREAKER, "verdict: halted, flattened (breaker)", id="flatten"
         ),
         pytest.param(CycleOutcome.HALTED_COOLDOWN, "verdict: halted, cooling down", id="cooldown"),
+        pytest.param(CycleOutcome.HALTED_PREFLIGHT, "verdict: halted, preflight", id="preflight"),
     ],
 )
 def test_the_summary_names_a_breaker_cycle_as_halted(

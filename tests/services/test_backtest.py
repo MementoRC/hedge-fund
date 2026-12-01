@@ -628,7 +628,7 @@ def test_a_crash_is_flattened_cooled_down_and_rearmed(monkeypatch: pytest.Monkey
     assert (honesty.flatten_count, honesty.cooldown_cycles) == (1, 0)
     # LATCHED from Tue Jan 16 to Thu Feb 29: 12 January and 21 February business days.
     assert (honesty.daily_breaker_days, honesty.drawdown_breaker_days) == (1, 33)
-    assert (honesty.max_halt_streak, honesty.halt_streak_exceeded) == (0, False)
+    assert (honesty.max_halt_streak, honesty.halt_streak_exceeded) == (1, False)  # the flatten
 
 
 def test_a_crash_past_the_total_drawdown_cap_is_flattened_and_never_rearmed(
@@ -667,4 +667,5 @@ def test_a_cooldown_longer_than_a_month_holds_one_rebalance_then_rearms(
     assert planned == [REBALANCES[0], *REBALANCES[3:]]
     honesty = report.metrics.honesty
     assert (honesty.flatten_count, honesty.cooldown_cycles) == (1, 1)
-    assert (honesty.max_halt_streak, honesty.halt_streak_exceeded) == (1, False)
+    # The flatten and the cooldown cycle form one halt streak.
+    assert (honesty.max_halt_streak, honesty.halt_streak_exceeded) == (2, False)

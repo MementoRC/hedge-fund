@@ -56,6 +56,12 @@ class CycleOutcome(StrEnum):
     INTERRUPTED = "interrupted"
 
 
+# Cycles where the book is not trading because of a breaker/preflight halt (BLOCKED is no halt).
+HALT_OUTCOMES: frozenset[CycleOutcome] = frozenset(
+    {CycleOutcome.HALTED_PREFLIGHT, CycleOutcome.FLATTENED_BREAKER, CycleOutcome.HALTED_COOLDOWN}
+)
+
+
 @dataclass(frozen=True)
 class CycleReport:
     """Audit record of one cycle; fields not reached are None, ``{}``, False or ``()``.

@@ -8,7 +8,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Protocol
 
 from hedge_fund.domain.backtest import Honesty, SimEvent, SimEventKind
-from hedge_fund.domain.cycle import CycleOutcome
+from hedge_fund.domain.cycle import HALT_OUTCOMES, CycleOutcome
 from hedge_fund.domain.risk import LatchPoint, LatchStatus, NavHistory
 from hedge_fund.engine.risk.breakers import (
     DEFAULT_BREAKERS,
@@ -41,10 +41,10 @@ DEFAULT_MAX_HALT_STREAK = 6  # consecutive halted rebalances tolerated before th
 
 
 def longest_halt_streak(outcomes: Iterable[CycleOutcome]) -> int:
-    """Longest run of consecutive outcomes that are halts (any ``HALTED_*`` member)."""
+    """Longest run of consecutive outcomes that are halts (``HALT_OUTCOMES``, flattens included)."""
     longest = current = 0
     for outcome in outcomes:
-        current = current + 1 if outcome.name.startswith("HALTED") else 0
+        current = current + 1 if outcome in HALT_OUTCOMES else 0
         longest = max(longest, current)
     return longest
 

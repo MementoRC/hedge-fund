@@ -226,6 +226,10 @@ class TradingCosts:
     borrow: float
 
 
+HALT_STREAK_RULE = 2  # current halt-streak counting rule; see ``Honesty.halt_streak_rule``
+LEGACY_HALT_STREAK_RULE = 1  # a report stored without a rule: flattens did not extend streaks
+
+
 @dataclass(frozen=True)
 class Honesty:
     """What a backtest dropped, rejected, closed out or tripped.
@@ -238,6 +242,8 @@ class Honesty:
     halt fields are ``None`` for a report stored before they existed (unknown, not zero).
     ``flatten_count`` and ``cooldown_cycles`` count FLATTENED_BREAKER and HALTED_COOLDOWN
     cycles (0 for a report stored before them: no flatten existed then).
+    ``halt_streak_rule`` versions how the streak counted: 1 = flattens did not extend a streak,
+    2 = they do (``HALT_OUTCOMES``). A report stored without it is rule 1.
     """
 
     price_unresolved: Mapping[str, int]
@@ -253,6 +259,7 @@ class Honesty:
     halt_streak_limit: int | None = None
     flatten_count: int = 0
     cooldown_cycles: int = 0
+    halt_streak_rule: int = HALT_STREAK_RULE
 
 
 @dataclass(frozen=True)

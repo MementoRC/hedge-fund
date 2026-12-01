@@ -147,6 +147,7 @@ def _verdict(obj: Mapping[str, Any]) -> RiskVerdict:
             drawdown=decode_float(breakers["drawdown"]),
             daily_tripped=breakers["daily_tripped"],
             drawdown_tripped=breakers["drawdown_tripped"],
+            terminal=breakers.get("terminal", False),
         ),
     )
 

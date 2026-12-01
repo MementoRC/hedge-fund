@@ -269,6 +269,7 @@ EXPECTED: dict[str, Any] = {
             "drawdown": 0.02,
             "daily_tripped": False,
             "drawdown_tripped": False,
+            "terminal": False,
         },
     },
     "order_prices": {"AAPL": [100.5, "2026-09-30"], "XOM": [110.25, "2026-09-29"]},
@@ -422,6 +423,18 @@ def test_load_all_reads_back_what_save_wrote(tmp_path: Path) -> None:
     [loaded] = load.reports
     assert jsonable(loaded) == jsonable(REPORT)  # REPORT holds NaN: compare the JSON form
     assert load.unreadable == {}
+
+
+def test_a_report_written_before_the_terminal_latch_loads_as_not_terminal(tmp_path: Path) -> None:
+    store: CycleReportStore = JsonCycleReportStore(tmp_path)
+    store.save(REPORT)
+    [path] = _runs(tmp_path)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    del data["verdict"]["breakers"]["terminal"]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    [loaded] = store.load_all().reports
+    assert loaded.verdict is not None
+    assert loaded.verdict.breakers.terminal is False
 
 
 def test_load_all_sorts_by_started_at(tmp_path: Path) -> None:

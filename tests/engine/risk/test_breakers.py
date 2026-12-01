@@ -318,11 +318,109 @@ def test_no_new_trip_while_latched() -> None:
 
 
 def test_after_a_rearm_the_next_trip_is_measured_from_the_rebased_peak() -> None:
-    # 79 is 21% under the old peak 100 but only 7.1% under the re-based 85.
+    # 79 is 21% under the old peak 100 but only 7.1% under the re-based 85 (the total cap is
+    # lifted here: the default 20% cap would trip it terminally, see the terminal tests).
     points = _points(
         (0, 100.0, False), (1, 90.0, False), (2, 90.0, True), (30, 85.0, True), (31, 79.0, False)
     )
-    assert drawdown_latch(points) == LatchState(LatchStatus.ARMED, _day(1), _day(2), 85.0, _day(30))
+    params = BreakerParams(max_total_drawdown=0.5)
+    assert drawdown_latch(points, params=params) == LatchState(
+        LatchStatus.ARMED, _day(1), _day(2), 85.0, _day(30)
+    )
+
+
+# --- terminal latch at the total drawdown cap ----------------------------------
+
+
+def test_default_total_drawdown_cap() -> None:
+    assert DEFAULT_BREAKERS.max_total_drawdown == 0.20
+
+
+@pytest.mark.parametrize("value", [0.0, 1.0, NAN, True, "x"])
+def test_rejects_an_invalid_total_drawdown_cap(value: object) -> None:
+    params = dataclasses.replace(DEFAULT_BREAKERS, max_total_drawdown=value)
+    with pytest.raises(ValueError, match="max_total_drawdown"):
+        drawdown_latch((), params=params)
+
+
+def test_a_round_that_rearms_inside_the_cap_still_rearms() -> None:
+    # 15% under the all-time high at the re-arm date: below the 20% cap.
+    points = _points((0, 100.0, False), (1, 92.0, False), (2, 90.0, True), (30, 85.0, True))
+    latch = drawdown_latch(points)
+    assert latch.status is LatchStatus.ARMED
+    assert latch.terminal is False
+    assert latch.peak == 85.0
+    assert latch.hwm == 100.0
+
+
+def test_cumulative_rounds_reaching_the_cap_stay_latched_at_the_rearm_date_and_beyond() -> None:
+    points = _points(
+        (0, 100.0, False),
+        (1, 92.0, False),  # round 1 trips (8% from 100)
+        (2, 92.0, True),
+        (30, 92.0, True),  # re-arms: 8% under the all-time high
+        (31, 84.64, False),  # round 2 trips (8% from 92), 15.4% under the all-time high
+        (32, 80.0, True),  # flat, 20% under the all-time high
+        (60, 80.0, True),  # the re-arm date (flat day 32 + 28)
+    )
+    assert drawdown_latch(points[:5]).terminal is False
+    for extra in ((61, 120.0, True), (400, 150.0, True)):
+        latch = drawdown_latch(_points(*_rows(points), extra))
+        assert latch.status is LatchStatus.LATCHED
+        assert latch.terminal is True
+        assert latch.rearm_date == _day(30)  # never re-armed again
+        assert latch.hwm == extra[1]  # the all-time high is never re-based
+
+
+def test_an_armed_slow_bleed_to_the_cap_trips_terminally() -> None:
+    # Re-armed at 85 (15% under 100); 80 is only 5.9% under the re-based peak but 20% under
+    # the all-time high.
+    points = _points(
+        (0, 100.0, False),
+        (1, 90.0, False),
+        (2, 90.0, True),
+        (30, 85.0, True),
+        (31, 82.0, False),
+    )
+    assert drawdown_latch(points).status is LatchStatus.ARMED
+    latch = drawdown_latch((*points, *_points((32, 80.0, False))))
+    assert latch.status is LatchStatus.LATCHED
+    assert latch.terminal is True
+    assert latch.trip_date == _day(32)
+    assert latch.flat_date is None
+
+
+def test_a_terminal_latch_still_records_its_flat_date() -> None:
+    # The cycle flattens and then cools down through the usual paths.
+    points = _points((0, 100.0, False), (1, 79.0, False), (2, 79.0, True), (60, 79.0, True))
+    latch = drawdown_latch(points)
+    assert (latch.status, latch.terminal, latch.flat_date) == (LatchStatus.LATCHED, True, _day(2))
+
+
+def test_the_all_time_high_follows_new_highs_while_latched() -> None:
+    points = _points((0, 100.0, False), (1, 90.0, False), (2, 130.0, False))
+    assert drawdown_latch(points).hwm == 130.0
+
+
+def test_a_latch_from_before_the_cap_loads_with_the_peak_and_not_terminal() -> None:
+    old = LatchState(LatchStatus.LATCHED, START, None, 100.0, None)
+    assert old.hwm is None
+    assert old.terminal is False
+    state = check_breakers(_nav(100.0, 90.0), old)
+    assert state.drawdown_tripped is True
+    assert state.terminal is False
+
+
+def test_the_breaker_state_reports_a_terminal_latch() -> None:
+    points = _points((0, 100.0, False), (1, 79.0, False))
+    nav = tuple(NavPoint(p.date, p.nav) for p in points)
+    state = check_breakers(nav, drawdown_latch(points))
+    assert state.drawdown_tripped is True
+    assert state.terminal is True
+
+
+def _rows(points: tuple[LatchPoint, ...]) -> list[tuple[int, float, bool]]:
+    return [((p.date - START).days, p.nav, p.is_flat) for p in points]
 
 
 @pytest.mark.parametrize("value", [0.0, -1.0, NAN, INF, True])

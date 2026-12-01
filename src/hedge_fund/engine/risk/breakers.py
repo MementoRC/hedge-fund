@@ -24,12 +24,14 @@ class BreakerParams:
     """Trip on a last daily return <= -daily_loss or a drawdown >= drawdown (fractions).
 
     ``rearm_after_days`` is the cooldown in calendar days between snapshot dates, counted
-    from the first flat snapshot after a drawdown trip.
+    from the first flat snapshot after a drawdown trip. ``max_total_drawdown`` caps the drawdown
+    from the all-time high NAV (never re-based): reaching it latches terminally.
     """
 
     daily_loss: float = 0.025
     drawdown: float = 0.08
     rearm_after_days: int = 28
+    max_total_drawdown: float = 0.20
 
 
 DEFAULT_BREAKERS = BreakerParams()
@@ -44,6 +46,11 @@ EMPTY_LATCH = LatchState(
 def drawdown_reached(drawdown: float, params: BreakerParams) -> bool:
     """``drawdown`` is at or past ``params.drawdown`` (inclusive, within the float tolerance)."""
     return drawdown >= params.drawdown - _TOLERANCE
+
+
+def total_drawdown_reached(drawdown: float, params: BreakerParams) -> bool:
+    """``drawdown`` from the all-time high is at or past ``params.max_total_drawdown``."""
+    return drawdown >= params.max_total_drawdown - _TOLERANCE
 
 
 def drawdown_latch(
@@ -65,7 +72,9 @@ def latch_history(
     sets ``flat_date`` (the trip point's own flatness is ignored); NAV recoveries are ignored
     and no new trip can happen. With ``flat_date`` set, the first point dated on or after
     ``flat_date + rearm_after_days`` re-arms, re-basing the peak to its NAV. A trip with no
-    later flat point stays LATCHED. Raises ValueError on invalid params or a malformed series
+    later flat point stays LATCHED. The all-time high (``hwm``) is never re-based; a drawdown
+    from it reaching ``params.max_total_drawdown`` makes the latch terminal, either by tripping
+    while ARMED or by refusing the re-arm: it stays LATCHED for good. Raises ValueError on invalid params or a malformed series
     (a NAV that is not finite and > 0, or dates not strictly ascending).
     """
     validate_breakers(params)
@@ -80,11 +89,20 @@ def latch_history(
 
 def _step(state: LatchState, point: LatchPoint, params: BreakerParams) -> LatchState:
     """One point of the replay."""
+    known_high = state.hwm if state.hwm is not None else state.peak  # older latches: the peak
+    hwm = point.nav if known_high is None else max(known_high, point.nav)
+    state = replace(state, hwm=hwm)
     if state.status is LatchStatus.ARMED:
         peak = point.nav if state.peak is None else max(state.peak, point.nav)
-        if drawdown_reached(1 - point.nav / peak, params):
+        capped = total_drawdown_reached(1 - point.nav / hwm, params)
+        if capped or drawdown_reached(1 - point.nav / peak, params):
             return replace(
-                state, status=LatchStatus.LATCHED, trip_date=point.date, flat_date=None, peak=peak
+                state,
+                status=LatchStatus.LATCHED,
+                trip_date=point.date,
+                flat_date=None,
+                peak=peak,
+                terminal=capped,
             )
         return replace(state, peak=peak)
     if state.flat_date is None:
@@ -93,6 +111,8 @@ def _step(state: LatchState, point: LatchPoint, params: BreakerParams) -> LatchS
             return replace(state, flat_date=point.date)
         return state
     if point.date >= state.flat_date + timedelta(days=params.rearm_after_days):
+        if state.terminal or total_drawdown_reached(1 - point.nav / hwm, params):
+            return replace(state, terminal=True)  # the cap holds the latch for good
         return replace(state, status=LatchStatus.ARMED, peak=point.nav, rearm_date=point.date)
     return state
 
@@ -105,7 +125,7 @@ def check_breakers(
     ``daily_loss`` is ``nav_t / nav_{t-1} - 1`` (0 with fewer than two points), tripped at or
     below ``-params.daily_loss``. The drawdown is the latch's: ``drawdown`` is
     ``1 - nav_t / latch.peak`` and ``drawdown_tripped`` is True while the latch is LATCHED.
-    ``latch`` must be ``drawdown_latch`` over the same snapshots as ``nav``. An empty history
+    ``terminal`` mirrors the latch's. ``latch`` must be ``drawdown_latch`` over the same snapshots as ``nav``. An empty history
     trips nothing. Raises ValueError on invalid params, a malformed history, or a non-empty
     history with a latch that has no peak.
     """
@@ -124,6 +144,7 @@ def check_breakers(
         drawdown=1 - last / latch.peak,
         daily_tripped=daily_tripped(daily, params),
         drawdown_tripped=latch.status is LatchStatus.LATCHED,
+        terminal=latch.terminal,
     )
 
 
@@ -134,7 +155,7 @@ def daily_tripped(daily: float, params: BreakerParams) -> bool:
 
 def validate_breakers(params: BreakerParams) -> None:
     """Type check first: bool and NaN would slip past plain range comparisons."""
-    names = ("daily_loss", "drawdown")
+    names = ("daily_loss", "drawdown", "max_total_drawdown")
     for name in names:
         value = getattr(params, name)
         if (

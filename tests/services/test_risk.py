@@ -217,6 +217,18 @@ def test_flat_benchmark_propagates_the_factor_model_error() -> None:
         assess_portfolio(_book(), SNAPSHOT, flat)
 
 
+def test_a_still_latched_latch_halts() -> None:
+    # Tripped 39 days ago and never flat since: the explicit latch stays LATCHED.
+    points = tuple(
+        LatchPoint(AS_OF - timedelta(days=ago), nav, False)
+        for ago, nav in ((40, 100.0), (39, 90.0), (1, 90.0), (0, 90.0))
+    )
+    nav = tuple(NavPoint(p.date, p.nav) for p in points)
+    verdict = _assess(_empty(), nav=nav, latch=drawdown_latch(points))
+    assert verdict.halt is True
+    assert verdict.approved is False
+
+
 def test_a_rearmed_latch_does_not_halt_below_the_all_time_peak() -> None:
     # Tripped 39 days ago, flat from 38 days ago, re-armed yesterday at 90: 10% under 100.
     points = tuple(

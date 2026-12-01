@@ -57,11 +57,12 @@ def test_outcome_values() -> None:
 
 
 def test_halt_outcomes_are_the_breaker_and_preflight_halts_not_vetoes() -> None:
-    assert HALT_OUTCOMES == {
+    expected = {
         CycleOutcome.HALTED_PREFLIGHT,
         CycleOutcome.FLATTENED_BREAKER,
         CycleOutcome.HALTED_COOLDOWN,
     }
+    assert set(HALT_OUTCOMES) == expected
     assert CycleOutcome.BLOCKED not in HALT_OUTCOMES
 
 

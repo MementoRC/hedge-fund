@@ -87,6 +87,20 @@ class RiskBreakdown:
 
 
 @dataclass(frozen=True)
+class RiskFit:
+    """What the pre-check scale-down did to a proposed book.
+
+    ``scale`` is the uniform factor applied to the whole book for ``vol`` (1.0 when none);
+    ``clipped`` lists the sorted tickers shrunk for ``name_risk``. ``fits`` is True when
+    the adjusted book then clears every limit the risk check enforces.
+    """
+
+    scale: float
+    clipped: tuple[str, ...]
+    fits: bool
+
+
+@dataclass(frozen=True)
 class BreakerState:
     """Circuit breakers at the latest NAV point; ``daily_loss`` is the signed last return.
 

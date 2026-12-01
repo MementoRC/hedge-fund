@@ -85,6 +85,7 @@ def test_report_field_order() -> None:
         "planned_client_order_ids",
         "budget",
         "spend",
+        "risk_fit",
     ]
 
 

@@ -26,7 +26,7 @@ from hedge_fund.domain.execution import (
 from hedge_fund.domain.orders import Holding, Order, OrderAction, OrderPlan
 from hedge_fund.domain.portfolio import Position, TargetPortfolio
 from hedge_fund.domain.research import NameResearch, ResearchResult, RunRecord, Verdict
-from hedge_fund.domain.risk import BreakerState, RiskBreakdown, RiskVerdict, Violation
+from hedge_fund.domain.risk import BreakerState, RiskBreakdown, RiskFit, RiskVerdict, Violation
 from hedge_fund.domain.shortlist import Candidate, Shortlist, Side
 from tests.adapters.cycle.test_json_report import AS_OF, REPORT
 
@@ -53,6 +53,7 @@ EMPTY = dataclasses.replace(
     planned_client_order_ids=(),
     budget=None,
     spend=None,
+    risk_fit=None,
 )
 
 
@@ -108,6 +109,7 @@ def _report_with(x: float) -> CycleReport:
         ),
         budget=BudgetPlan(x, Estimate(x, EstimateSource.HISTORY, 1), 1, 3, 1, 2, x, False, ()),
         spend=Spend(x, 1, 0, (), None),
+        risk_fit=RiskFit(x, ("AAPL",), False),
     )
 
 
@@ -146,7 +148,7 @@ def test_non_finite_strings_decode_back_for_every_float_field(x: float) -> None:
     decoded = decode_report(_through_json(original))
     expected = list(_floats(original))
     found = list(_floats(decoded))
-    assert len(expected) == 34  # every float-typed field of the report types, once each
+    assert len(expected) == 35  # every float-typed field of the report types, once each
     assert len(found) == len(expected)
     if math.isnan(x):
         assert all(math.isnan(value) for value in found)
@@ -160,6 +162,19 @@ def test_a_report_written_before_budgets_loads_with_none() -> None:
     decoded = decode_report(body)
     assert (decoded.budget, decoded.spend) == (None, None)
     assert decoded == dataclasses.replace(FINITE, budget=None, spend=None)
+
+
+def test_a_report_written_before_the_scale_down_loads_with_none() -> None:
+    body = _through_json(FINITE)
+    del body["risk_fit"]
+    decoded = decode_report(body)
+    assert decoded.risk_fit is None
+    assert decoded == dataclasses.replace(FINITE, risk_fit=None)
+
+
+def test_the_risk_fit_decodes_to_its_type() -> None:
+    decoded = decode_report(_through_json(FINITE))
+    assert decoded.risk_fit == RiskFit(scale=0.9, clipped=("AAPL",), fits=True)
 
 
 def test_the_budget_and_spend_decode_to_their_types() -> None:

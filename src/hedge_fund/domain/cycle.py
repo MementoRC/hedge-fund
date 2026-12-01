@@ -14,7 +14,7 @@ from hedge_fund.domain.execution import ExecutionReport
 from hedge_fund.domain.orders import OrderPlan
 from hedge_fund.domain.portfolio import TargetPortfolio
 from hedge_fund.domain.research import ResearchResult
-from hedge_fund.domain.risk import RiskVerdict
+from hedge_fund.domain.risk import RiskFit, RiskVerdict
 from hedge_fund.domain.shortlist import Shortlist
 
 
@@ -66,7 +66,10 @@ class CycleReport:
     when ``execute_plan`` raised; ``execution`` is then None and
     ``planned_client_order_ids`` holds the plan's ids in submission order. ``budget`` is the
     pre-research plan (None without a budget, or when stored research was reused); ``spend``
-    covers the research runs this cycle made (None until research finished). Not validated.
+    covers the research runs this cycle made (None until research finished). ``risk_fit``
+    records the scale-down applied to ``target`` before the risk check (None when it is off
+    or not reached; older reports lack it). ``target`` is then the adjusted book. Not
+    validated.
     """
 
     as_of: date
@@ -91,3 +94,4 @@ class CycleReport:
     planned_client_order_ids: tuple[str, ...]
     budget: BudgetPlan | None = None
     spend: Spend | None = None
+    risk_fit: RiskFit | None = None

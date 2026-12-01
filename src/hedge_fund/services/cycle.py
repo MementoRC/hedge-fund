@@ -24,7 +24,7 @@ from hedge_fund.domain.macro import MACRO_SERIES, RATE_SERIES, RISKOFF_SERIES
 from hedge_fund.domain.orders import OrderPlan
 from hedge_fund.domain.portfolio import TargetPortfolio
 from hedge_fund.domain.research import ResearchResult
-from hedge_fund.domain.risk import LatchState, LatchStatus, NavHistory, RiskVerdict
+from hedge_fund.domain.risk import LatchState, LatchStatus, NavHistory, RiskFit, RiskVerdict
 from hedge_fund.domain.shortlist import Shortlist
 from hedge_fund.domain.snapshot import PriceSnapshot
 from hedge_fund.engine.account import latch_points, nav_history
@@ -54,6 +54,7 @@ from hedge_fund.engine.orders import (
 )
 from hedge_fund.engine.portfolio.alpha import DEFAULT_ALPHA, AlphaParams
 from hedge_fund.engine.portfolio.correlation import DEFAULT_CORRELATION, CorrelationParams
+from hedge_fund.engine.portfolio.fit_limits import DEFAULT_MARGIN
 from hedge_fund.engine.portfolio.optimize import DEFAULT_OPTIMIZE, OptimizeParams
 from hedge_fund.engine.portfolio.risk_model import DEFAULT_RISK, RiskParams
 from hedge_fund.engine.research.conviction import DEFAULT_CONVICTION, ConvictionParams
@@ -79,7 +80,7 @@ from hedge_fund.services.execution import execute_plan
 from hedge_fund.services.fundamentals import build_fundamentals_snapshot
 from hedge_fund.services.portfolio import build_portfolio, fetch_benchmark
 from hedge_fund.services.research import research_shortlist
-from hedge_fund.services.risk import assess_portfolio
+from hedge_fund.services.risk import assess_portfolio, fit_portfolio
 from hedge_fund.services.snapshots import LOOKBACK_ROWS, build_snapshot, calendar_window
 from hedge_fund.universe import Universe
 
@@ -123,7 +124,11 @@ class FlattenError(RuntimeError):
 
 @dataclass(frozen=True)
 class CycleParams:
-    """Every engine param set the cycle passes on; defaults are the engine's own."""
+    """Every engine param set the cycle passes on; defaults are the engine's own.
+
+    ``fit_to_limits`` scales the proposed book down to the ``vol`` and ``name_risk`` limits
+    (tightened by ``fit_margin``) before the risk check, which stays the backstop.
+    """
 
     shortlist: ShortlistParams = DEFAULT_SHORTLIST
     conviction: ConvictionParams = DEFAULT_CONVICTION
@@ -134,6 +139,8 @@ class CycleParams:
     limits: RiskLimits = DEFAULT_LIMITS
     breakers: BreakerParams = DEFAULT_BREAKERS
     orders: OrderParams = DEFAULT_ORDERS
+    fit_to_limits: bool = True
+    fit_margin: float = DEFAULT_MARGIN
 
 
 @dataclass(frozen=True)
@@ -178,6 +185,7 @@ class _Run:
     planned_client_order_ids: tuple[str, ...] = ()
     budget: BudgetPlan | None = None
     spend: Spend | None = None
+    risk_fit: RiskFit | None = None
 
     def report(self, outcome: CycleOutcome, error: BaseException | None) -> CycleReport:
         """The report so far; ``failed_stage`` and ``error`` only when ``error`` is set."""
@@ -204,6 +212,7 @@ class _Run:
             planned_client_order_ids=self.planned_client_order_ids,
             budget=self.budget,
             spend=self.spend,
+            risk_fit=self.risk_fit,
         )
 
 
@@ -346,6 +355,16 @@ def _plan(
     )
     run.target = target
     run.stage = "risk"
+    if params.fit_to_limits:
+        target, run.risk_fit = fit_portfolio(
+            target,
+            snapshot,
+            benchmark,
+            limits=params.limits,
+            risk=params.risk,
+            margin=params.fit_margin,
+        )
+        run.target = target
     verdict = assess_portfolio(
         target,
         snapshot,

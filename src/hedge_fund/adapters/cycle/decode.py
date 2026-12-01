@@ -3,7 +3,8 @@
 Every float-typed field goes through ``decode_float``, so the ``"nan"`` / ``"inf"`` /
 ``"-inf"`` strings ``jsonable`` writes come back as floats. Research names reuse the
 research store's decoders. A malformed body raises KeyError, TypeError or ValueError.
-``budget`` and ``spend`` are absent from reports written before 7c: they decode as None.
+``budget`` and ``spend`` are absent from reports written before 7c, and ``risk_fit`` from
+those written before the pre-check scale-down: they decode as None.
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ from hedge_fund.domain.execution import ExecutionReport, OrderRequest, SubmitRes
 from hedge_fund.domain.orders import Holding, Order, OrderAction, OrderPlan
 from hedge_fund.domain.portfolio import Position, TargetPortfolio
 from hedge_fund.domain.research import ResearchResult
-from hedge_fund.domain.risk import BreakerState, RiskBreakdown, RiskVerdict, Violation
+from hedge_fund.domain.risk import BreakerState, RiskBreakdown, RiskFit, RiskVerdict, Violation
 from hedge_fund.domain.shortlist import Shortlist, Side
 
 
@@ -51,6 +52,7 @@ def decode_report(obj: Mapping[str, Any]) -> CycleReport:
         planned_client_order_ids=tuple(obj["planned_client_order_ids"]),
         budget=_optional(obj.get("budget"), _budget_plan),
         spend=_optional(obj.get("spend"), _spend),
+        risk_fit=_optional(obj.get("risk_fit"), _risk_fit),
     )
 
 
@@ -233,6 +235,12 @@ def _strings(value: Any) -> tuple[str, ...]:
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         raise TypeError(f"expected a list of strings, got {value!r}")
     return tuple(value)
+
+
+def _risk_fit(obj: Mapping[str, Any]) -> RiskFit:
+    return RiskFit(
+        scale=decode_float(obj["scale"]), clipped=tuple(obj["clipped"]), fits=obj["fits"]
+    )
 
 
 def _spend(obj: Mapping[str, Any]) -> Spend:

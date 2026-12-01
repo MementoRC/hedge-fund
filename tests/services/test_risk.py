@@ -148,6 +148,12 @@ def test_fit_portfolio_leaves_an_empty_book_alone() -> None:
     assert fit == RiskFit(scale=1.0, clipped=(), fits=True)
 
 
+@pytest.mark.parametrize("margin", [-0.01, 1.0, float("nan")])
+def test_fit_portfolio_rejects_an_invalid_margin_even_for_an_empty_book(margin: float) -> None:
+    with pytest.raises(ValueError, match="margin"):
+        fit_portfolio(_empty(), SNAPSHOT, SPY, margin=margin)
+
+
 def test_fit_portfolio_rejects_the_inputs_assess_portfolio_rejects() -> None:
     with pytest.raises(ValueError, match="as_of"):
         fit_portfolio(dataclasses.replace(_book(), as_of=AS_OF - timedelta(days=1)), SNAPSHOT, SPY)

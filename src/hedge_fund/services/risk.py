@@ -93,6 +93,8 @@ def fit_portfolio(
     validate_book_inputs(target, snapshot, benchmark, ())
     validate_limits(limits)
     validate_risk_params(risk)
+    if not 0.0 <= margin < 1.0:
+        raise ValueError(f"margin must be in [0, 1), got {margin!r}")
     if not target.positions:
         return target, RiskFit(scale=1.0, clipped=(), fits=True)
     model = fit_factor_model(snapshot.closes, benchmark, snapshot.sectors, params=risk)

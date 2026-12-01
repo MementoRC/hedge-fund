@@ -166,8 +166,10 @@ def test_positions_stay_in_canonical_order_and_side() -> None:
     breakdown = decompose(MODEL, WEIGHTS)
     limits = dataclasses.replace(LOOSE, name_risk=max(breakdown.by_name.values()) * 0.3)
     fitted, _ = fit_to_risk_limits(_book(), MODEL, limits=limits, margin=MARGIN)
-    longs = [p for p in fitted.positions if p.side is Side.LONG]
-    assert list(fitted.positions[: len(longs)]) == longs
+    weights = _weights(fitted)
+    longs = sorted((t for t, w in weights.items() if w > 0), key=lambda t: (-weights[t], t))
+    shorts = sorted((t for t, w in weights.items() if w < 0), key=lambda t: (weights[t], t))
+    assert [p.ticker for p in fitted.positions] == longs + shorts
     assert all((p.weight > 0) == (p.side is Side.LONG) for p in fitted.positions)
 
 

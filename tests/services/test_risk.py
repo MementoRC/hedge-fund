@@ -16,6 +16,7 @@ from hedge_fund.domain.risk import (
     LatchState,
     LatchStatus,
     NavPoint,
+    RiskFit,
     RiskVerdict,
 )
 from hedge_fund.domain.shortlist import Candidate, Side
@@ -24,7 +25,7 @@ from hedge_fund.engine.risk.breakers import BreakerParams, drawdown_latch
 from hedge_fund.engine.risk.factor_model import empty_breakdown
 from hedge_fund.engine.risk.limits import RiskLimits
 from hedge_fund.services.portfolio import build_portfolio
-from hedge_fund.services.risk import assess_portfolio
+from hedge_fund.services.risk import assess_portfolio, fit_portfolio
 from tests.factories import make_closes, snapshot_from
 
 # Three sectors of four random-walk names; within each sector the alphabetically 1st and
@@ -129,6 +130,41 @@ def test_empty_book_is_approved_with_a_zero_breakdown() -> None:
         breakdown=empty_breakdown(),
         breakers=QUIET,
     )
+
+
+def test_fit_portfolio_turns_the_name_risk_veto_into_an_approval() -> None:
+    fitted, fit = fit_portfolio(_book(), SNAPSHOT, SPY)
+    verdict = _assess(fitted)
+    assert verdict.approved is True
+    assert fit.fits is True
+    assert fit.clipped != ()
+    assert fit.scale == 1.0
+    assert _assess(_book()).approved is False  # the input book is untouched
+
+
+def test_fit_portfolio_tightens_the_limits_it_is_given() -> None:
+    limits = RiskLimits(vol=0.02)
+    fitted, fit = fit_portfolio(_book(), SNAPSHOT, SPY, limits=limits)
+    assert fit.scale < 1.0
+    assert _assess(fitted, limits=limits).breakdown.total_vol <= 0.02 * (1 - 0.02) + 1e-12
+
+
+def test_fit_portfolio_leaves_an_empty_book_alone() -> None:
+    book = _empty()
+    fitted, fit = fit_portfolio(book, SNAPSHOT, SPY)
+    assert fitted is book
+    assert fit == RiskFit(scale=1.0, clipped=(), fits=True)
+
+
+@pytest.mark.parametrize("margin", [-0.01, 1.0, float("nan")])
+def test_fit_portfolio_rejects_an_invalid_margin_even_for_an_empty_book(margin: float) -> None:
+    with pytest.raises(ValueError, match="margin"):
+        fit_portfolio(_empty(), SNAPSHOT, SPY, margin=margin)
+
+
+def test_fit_portfolio_rejects_the_inputs_assess_portfolio_rejects() -> None:
+    with pytest.raises(ValueError, match="as_of"):
+        fit_portfolio(dataclasses.replace(_book(), as_of=AS_OF - timedelta(days=1)), SNAPSHOT, SPY)
 
 
 def test_tripped_breaker_halts_even_an_empty_book() -> None:

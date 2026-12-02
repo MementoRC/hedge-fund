@@ -1188,6 +1188,40 @@ def test_an_approved_plan_is_submitted() -> None:
     assert world.report_store.saved == [report]
 
 
+VOL_LIMITS = RiskLimits(vol=0.01, name_risk=1.0, factor_share=1.0)  # the seeded book exceeds it
+
+
+def test_a_cycle_blocked_for_vol_without_the_scale_down_is_approved_with_it() -> None:
+    off = World(params=_params(limits=VOL_LIMITS, fit_to_limits=False))
+    blocked = _run(off)
+    assert blocked.outcome is CycleOutcome.BLOCKED
+    assert blocked.verdict is not None
+    assert [v.check for v in blocked.verdict.violations] == ["vol"]
+    assert blocked.risk_fit is None
+
+    on = World(params=_params(limits=VOL_LIMITS))
+    report = _run(on)
+    assert report.outcome is CycleOutcome.SUBMITTED
+    assert report.verdict is not None
+    assert report.verdict.approved is True
+    assert report.verdict.breakdown.total_vol <= VOL_LIMITS.vol * (1 - 0.02) + 1e-12
+    assert report.risk_fit is not None
+    assert (report.risk_fit.fits, report.risk_fit.clipped) == (True, ())
+    assert report.risk_fit.scale < 1.0
+    assert blocked.target is not None
+    assert report.target is not None
+    assert report.target.gross == pytest.approx(blocked.target.gross * report.risk_fit.scale)
+    assert on.broker.submitted == _ids(report.plan)
+
+
+def test_the_margin_reaches_the_scale_down() -> None:
+    tight = _run(World(params=_params(limits=VOL_LIMITS, fit_margin=0.2)), options=DRY)
+    loose = _run(World(params=_params(limits=VOL_LIMITS, fit_margin=0.0)), options=DRY)
+    assert tight.risk_fit is not None
+    assert loose.risk_fit is not None
+    assert tight.risk_fit.scale == pytest.approx(loose.risk_fit.scale * 0.8)
+
+
 @pytest.mark.parametrize(
     ("world", "outcome", "status"),
     [

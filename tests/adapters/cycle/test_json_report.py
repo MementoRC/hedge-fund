@@ -24,7 +24,7 @@ from hedge_fund.domain.ledger import ReportLoad
 from hedge_fund.domain.orders import Holding, Order, OrderAction, OrderPlan
 from hedge_fund.domain.portfolio import Position, TargetPortfolio
 from hedge_fund.domain.research import NameResearch, Rating, ResearchResult, RunRecord, Verdict
-from hedge_fund.domain.risk import BreakerState, RiskBreakdown, RiskVerdict, Violation
+from hedge_fund.domain.risk import BreakerState, RiskBreakdown, RiskFit, RiskVerdict, Violation
 from hedge_fund.domain.shortlist import Candidate, Shortlist, Side
 from hedge_fund.ports.cycle import CycleReportStore
 
@@ -166,6 +166,7 @@ REPORT = CycleReport(
         reasons=("k 3→2: 40×3×$0.80=$96.00 > $80.00",),
     ),
     spend=Spend(total=1.5, runs=1, unknown_runs=0, usage=(USAGE,), over_budget=False),
+    risk_fit=RiskFit(scale=0.9, clipped=("AAPL",), fits=True),
     terminal=True,
 )
 
@@ -320,6 +321,7 @@ EXPECTED: dict[str, Any] = {
         "usage": [USAGE_JSON],
         "over_budget": False,
     },
+    "risk_fit": {"scale": 0.9, "clipped": ["AAPL"], "fits": True},
     "terminal": True,
 }
 

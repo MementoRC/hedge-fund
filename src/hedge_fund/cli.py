@@ -26,6 +26,7 @@ from typing import Annotated, NoReturn
 import typer
 
 from hedge_fund.adapters.account import JsonBreakerResetStore, JsonSnapshotStore
+from hedge_fund.adapters.account.file_lock import FileCycleLock
 from hedge_fund.adapters.approval import ConsoleApprovalGate
 from hedge_fund.adapters.approval.auto import AutoApprovalGate
 from hedge_fund.adapters.attribution import JsonAttributionReportStore
@@ -118,6 +119,7 @@ from hedge_fund.engine.backtest.membership import (
 from hedge_fund.engine.execution import MARKET_TZ
 from hedge_fund.ports.broker import BrokerError
 from hedge_fund.ports.fundamentals import FundamentalsProviderError
+from hedge_fund.ports.lock import CycleLockedError
 from hedge_fund.services.attribute import AttributeDeps, AttributionSaveError, run_attribute
 from hedge_fund.services.backtest import BacktestDeps, BacktestError, run_backtest
 from hedge_fund.services.backtest_coverage import store_coverage
@@ -211,6 +213,7 @@ def build_deps(root: Path, prices: Path) -> CycleDeps:
         report_store=JsonCycleReportStore(root),
         price_table=price_table,
         reset_store=JsonBreakerResetStore(root),
+        cycle_lock=FileCycleLock(root),
     )
 
 
@@ -345,7 +348,8 @@ def cycle(
     """Run one paper-trading cycle, from data to execution, and save its report.
 
     Refuses (exit 1) while orders from an earlier cycle are still open at the broker; run
-    `settle` or wait for the open first. A dry run does not check.
+    `settle` or wait for the open first. A dry run does not check. Also refuses (exit 1)
+    while another live cycle is running; a dry run takes no lock.
     """
     min_valid = CycleParams().conviction.min_valid
     if k < min_valid:
@@ -368,7 +372,7 @@ def cycle(
         raise typer.Exit(max(_exit_code(exc.report), 1)) from exc
     except SubmissionWindowError as exc:
         _fail(f"{exc}; --any-time overrides this check", exc)
-    except PendingOrdersError as exc:
+    except (PendingOrdersError, CycleLockedError) as exc:
         _fail(str(exc), exc)
     except KeyboardInterrupt as exc:
         _fail(f"interrupted; the partial report is under {runs}", exc)

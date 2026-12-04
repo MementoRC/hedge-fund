@@ -30,6 +30,7 @@ from hedge_fund.domain.orders import Order, OrderAction
 from hedge_fund.domain.research import NameResearch, ResearchResult, RunRecord, Verdict
 from hedge_fund.domain.risk import BreakerState, RiskBreakdown, RiskVerdict, Violation
 from hedge_fund.domain.shortlist import Candidate, Side
+from hedge_fund.ports.lock import CycleLockedError
 from hedge_fund.ports.macro import MacroProviderError
 from hedge_fund.services.cycle import CycleDeps, PendingOrdersError, ReportSaveError
 from tests.cycle_world import AS_OF, EVENING, MACRO, SESSION, Clock, World
@@ -243,6 +244,17 @@ def test_open_orders_from_an_earlier_cycle_exit_1_with_the_message(
 ) -> None:
     message = "1 order(s) from an earlier cycle are still open at the broker: x (as_of 2026-09-29)"
     _canned(monkeypatch, PendingOrdersError(message))
+    result = _invoke("--root", str(tmp_path))
+    assert result.exit_code == 1
+    assert message in result.stderr
+    assert "partial report" not in result.stderr
+
+
+def test_a_held_cycle_lock_exits_1_with_the_message(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    message = "another live cycle holds data/cycle.lock; not waiting, nothing submitted"
+    _canned(monkeypatch, CycleLockedError(message))
     result = _invoke("--root", str(tmp_path))
     assert result.exit_code == 1
     assert message in result.stderr

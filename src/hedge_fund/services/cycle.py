@@ -74,6 +74,7 @@ from hedge_fund.ports.broker import Broker, OrderDataError
 from hedge_fund.ports.cycle import CycleReportStore
 from hedge_fund.ports.data import DataProvider
 from hedge_fund.ports.fundamentals import FundamentalsProvider
+from hedge_fund.ports.lock import CycleLock
 from hedge_fund.ports.macro import MacroProvider, MacroProviderError
 from hedge_fund.ports.research import Researcher, ResearchStore
 from hedge_fund.services.account import read_snapshot
@@ -162,6 +163,7 @@ class CycleDeps:
     params: CycleParams = CycleParams()
     price_table: PriceTable = field(default_factory=PriceTable)
     reset_store: BreakerResetStore | None = None
+    cycle_lock: CycleLock | None = None
 
 
 @dataclass
@@ -247,7 +249,26 @@ def run_cycle(
     partial report with ``failed_stage`` and ``error`` and re-raises the original exception;
     if that save fails too, the failure is added to it with ``add_note``. A completed cycle
     whose report cannot be saved raises ReportSaveError carrying the report.
+
+    Outside dry-run, with ``deps.cycle_lock`` set, the whole cycle (account read to
+    submission) runs under that exclusive lock; while another live cycle holds it this one
+    raises CycleLockedError at once: nothing is read, submitted or reported.
     """
+    if options.dry_run or deps.cycle_lock is None:
+        return _run_and_save(deps, as_of=as_of, today=today, options=options, now=now, data=data)
+    with deps.cycle_lock.hold():
+        return _run_and_save(deps, as_of=as_of, today=today, options=options, now=now, data=data)
+
+
+def _run_and_save(
+    deps: CycleDeps,
+    *,
+    as_of: date,
+    today: date,
+    options: CycleOptions,
+    now: Callable[[], datetime],
+    data: PlanData | None,
+) -> CycleReport:
     run = _Run(as_of=as_of, started_at=now(), dry_run=options.dry_run)
     try:
         outcome = _cycle(deps, run, today=today, options=options, now=now, data=data)

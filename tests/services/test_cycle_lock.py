@@ -8,7 +8,7 @@ from contextlib import contextmanager
 
 import pytest
 
-from hedge_fund.domain.cycle import CycleOptions, CycleOutcome
+from hedge_fund.domain.cycle import CycleOptions, CycleOutcome, CycleReport
 from hedge_fund.ports.lock import CycleLockedError
 from hedge_fund.services.cycle import run_cycle
 from tests.cycle_world import AS_OF, EVENING, TODAY, Clock, World
@@ -34,6 +34,20 @@ class FakeLock:
             self.active = False
 
 
+def _watch_saves(world: World, lock: FakeLock) -> list[bool]:
+    """Record ``lock.active`` at every report save, i.e. whether cycle work ran under the lock."""
+    seen: list[bool] = []
+    store = world.report_store
+    original = store.save
+
+    def save(report: CycleReport) -> None:
+        seen.append(lock.active)
+        original(report)
+
+    store.save = save  # type: ignore[method-assign]
+    return seen
+
+
 def _run(world: World, lock: FakeLock, *, dry_run: bool = False):  # noqa: ANN202
     deps = dataclasses.replace(world.deps, cycle_lock=lock)
     return run_cycle(
@@ -57,19 +71,23 @@ def test_held_lock_refuses_the_live_cycle_and_submits_nothing() -> None:
 def test_lock_is_held_for_the_whole_live_cycle_and_released_after() -> None:
     world = World()
     lock = FakeLock()
+    saves = _watch_saves(world, lock)
     report = _run(world, lock)
     assert report.outcome is not CycleOutcome.DRY_RUN
     assert lock.entered == 1
+    assert saves == [True]
     assert lock.active is False
 
 
 def test_lock_is_released_when_the_cycle_raises() -> None:
     world = World()
     lock = FakeLock()
+    saves = _watch_saves(world, lock)
     world.prices = None  # type: ignore[assignment]
     with pytest.raises(Exception):  # noqa: B017, PT011
         _run(world, lock)
     assert lock.entered == 1
+    assert saves == [True]
     assert lock.active is False
 
 

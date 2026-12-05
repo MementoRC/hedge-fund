@@ -21,6 +21,7 @@ SHARPE_MARGIN = 0.05
 DSR_THRESHOLD = 0.95
 DEFAULT_CORE = "G100"
 _SLACK = 1e-12
+_NEIGHBOUR_COUNT = 2
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,8 @@ def research_verdict(
     candidate: str, vs_g100: Comparison, neighbours: Sequence[Comparison]
 ) -> Verdict:
     """The three margins vs G100, and at least one neighbour also passing them."""
+    if len(neighbours) != _NEIGHBOUR_COUNT:
+        raise ValueError(f"expected exactly 2 neighbours, got {len(neighbours)}")
     neighbourhood = any(_passed(margin_checks(neighbour)) for neighbour in neighbours)
     checks = (*margin_checks(vs_g100), Check("neighbourhood", neighbourhood))
     return _verdict(candidate, Period.RESEARCH, checks)
@@ -63,7 +66,10 @@ def research_verdict(
 def validation_verdict(
     candidate: str, vs_g100: Comparison, vs_g80: Comparison, dsr: float
 ) -> Verdict:
-    """The three margins vs G100, DSR >= 0.95, and matched CAGR above G80/SHY20's."""
+    """The three margins vs G100, DSR >= 0.95, and matched CAGR above G80/SHY20's.
+
+    The G80/SHY20 check is a strict ``>`` with no tolerance, per the spec word "beats".
+    """
     checks = (
         *margin_checks(vs_g100),
         Check("deflated_sharpe", _at_least(dsr, DSR_THRESHOLD)),

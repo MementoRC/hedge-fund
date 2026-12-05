@@ -27,10 +27,25 @@ WINNER = _metrics(cagr=0.07, sharpe=1.0, calmar=0.6)
 MARGINS_PASS = (Check("cagr_margin", True), Check("sharpe_margin", True), Check("calmar", True))
 
 
-def _cmp(candidate, baseline=BASE, *, blended=Side.CANDIDATE, matched=True) -> Comparison:
+def _cmp(
+    candidate,
+    baseline=BASE,
+    *,
+    blended=Side.CANDIDATE,
+    matched=True,
+    matched_candidate=None,
+    matched_baseline=None,
+) -> Comparison:
     if not matched:
         return Comparison(candidate, baseline, blended, None, None, None)
-    return Comparison(candidate, baseline, blended, 0.1, candidate, baseline)
+    return Comparison(
+        candidate,
+        baseline,
+        blended,
+        0.1,
+        candidate if matched_candidate is None else matched_candidate,
+        baseline if matched_baseline is None else matched_baseline,
+    )
 
 
 def _checks(verdict: Verdict) -> dict[str, bool]:
@@ -88,6 +103,27 @@ def test_research_passes_with_one_passing_neighbour():
     )
 
 
+def test_margins_use_the_matched_metrics_not_the_raw_ones():
+    raw_fails = _cmp(BASE, matched_candidate=WINNER)
+
+    assert margin_checks(raw_fails) == MARGINS_PASS
+    assert research_verdict("IV5", raw_fails, [_cmp(WINNER), _cmp(BASE)]).passed
+
+
+def test_margins_fail_when_only_the_raw_metrics_pass():
+    matched_fails = _cmp(WINNER, matched_candidate=BASE)
+
+    failed = [check.name for check in margin_checks(matched_fails) if not check.passed]
+    assert failed == ["cagr_margin", "sharpe_margin"]
+    assert not research_verdict("IV5", matched_fails, [_cmp(WINNER), _cmp(WINNER)]).passed
+
+
+@pytest.mark.parametrize("count", [0, 1, 3])
+def test_research_needs_exactly_two_neighbours(count):
+    with pytest.raises(ValueError, match="exactly 2 neighbours"):
+        research_verdict("IV5", _cmp(WINNER), [_cmp(WINNER)] * count)
+
+
 def test_research_fails_without_a_passing_neighbour():
     verdict = research_verdict("IV5", _cmp(WINNER), [_cmp(BASE), _cmp(BASE)])
 
@@ -143,6 +179,20 @@ def test_holdout_fails_on_a_deeper_drawdown():
     verdict = holdout_verdict("IV5", _cmp(_metrics(drawdown=0.13)))
 
     assert _checks(verdict) == {"matched_cagr": True, "max_drawdown": False}
+
+
+def test_holdout_drawdown_is_the_raw_one_not_the_matched_one():
+    raw_deeper = _cmp(
+        _metrics(drawdown=0.13), matched_candidate=_metrics(drawdown=0.12), matched_baseline=BASE
+    )
+
+    assert _checks(holdout_verdict("IV5", raw_deeper))["max_drawdown"] is False
+
+
+def test_holdout_drawdown_equal_to_g100s_passes():
+    verdict = holdout_verdict("IV5", _cmp(_metrics(drawdown=BASE.max_drawdown)))
+
+    assert _checks(verdict)["max_drawdown"] is True
 
 
 @pytest.mark.parametrize(("blended", "cagr"), [(Side.CANDIDATE, False), (Side.BASELINE, True)])

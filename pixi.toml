@@ -42,6 +42,7 @@ cycle = "hedge-fund cycle"
 settle = "hedge-fund settle"
 attribute = "hedge-fund attribute"
 verify = "hedge-fund verify"
+static-mix = "hedge-fund static-mix"
 
 [feature.ci.dependencies]
 ruff = ">=0.8.4"

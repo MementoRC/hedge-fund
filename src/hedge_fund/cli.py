@@ -15,7 +15,9 @@ Tests replace them. Paper trading only.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
+import json
 import os
 import shutil
 from collections.abc import Mapping, Sequence
@@ -42,7 +44,9 @@ from hedge_fund.adapters.broker.simulated import SimulatedBroker, SimulationErro
 from hedge_fund.adapters.cost import PRICES_FILE, load_prices
 from hedge_fund.adapters.cycle import JsonCycleReportStore
 from hedge_fund.adapters.cycle.json_report import RUNS_DIR
+from hedge_fund.adapters.data._atomic import atomic_create
 from hedge_fund.adapters.data.edgar_provider import EdgarProvider
+from hedge_fund.adapters.data.etf_cache import CachingEtfBars
 from hedge_fund.adapters.data.factory import (
     default_fundamentals_provider,
     default_macro_provider,
@@ -61,6 +65,7 @@ from hedge_fund.adapters.data.frozen_store import (
     write_store,
 )
 from hedge_fund.adapters.data.sec_sources import SecLookups
+from hedge_fund.adapters.data.yfinance_etf import YFinanceEtfBars
 from hedge_fund.adapters.data.yfinance_history import YFinanceHistory
 from hedge_fund.adapters.data.yfinance_provider import YFinanceProvider
 from hedge_fund.adapters.demo_marker import (
@@ -109,6 +114,7 @@ from hedge_fund.domain.verification import (
     VerificationReport,
     VerifyOutcome,
 )
+from hedge_fund.engine.allocation.periods import Period, window
 from hedge_fund.engine.backtest.calendar import in_window, rebalance_days, trading_days
 from hedge_fund.engine.backtest.coverage import CoverageReport
 from hedge_fund.engine.backtest.membership import (
@@ -118,6 +124,7 @@ from hedge_fund.engine.backtest.membership import (
 )
 from hedge_fund.engine.execution import MARKET_TZ
 from hedge_fund.ports.broker import BrokerError
+from hedge_fund.ports.etf_prices import EtfBarsProvider
 from hedge_fund.ports.fundamentals import FundamentalsProviderError
 from hedge_fund.ports.lock import CycleLockedError
 from hedge_fund.services.attribute import AttributeDeps, AttributionSaveError, run_attribute
@@ -134,6 +141,7 @@ from hedge_fund.services.cycle import (
     run_cycle,
 )
 from hedge_fund.services.settle import SettleDeps, SettlementSaveError, run_settle
+from hedge_fund.services.static_mix import StaticMixReport, run_static_mix
 from hedge_fund.services.verify import VerificationSaveError, VerifyDeps, run_verify
 from hedge_fund.sitegen.build import SiteError, build_site
 from hedge_fund.universe import load_universe, resource_text
@@ -145,6 +153,8 @@ DEFAULT_SNAPSHOT_START = date(2010, 1, 1)
 DEFAULT_BACKTEST_CASH = 100_000.0
 DEFAULT_DEMO_ROOT = Path("data", "demo")
 DEFAULT_SITE_OUT = Path("website", "docs", "generated")
+DEFAULT_STATIC_MIX_ROOT = Path("data")
+HOLDOUT_RESULTS = Path("results", "static-mix-holdout.json")  # under --root; fixed: runs once
 _FAILED_LEGS = frozenset({SubmitStatus.ERROR, SubmitStatus.REJECTED})
 _SETTLE_EXIT: Mapping[SettleOutcome, int] = {
     SettleOutcome.CLEAN: 0,
@@ -265,6 +275,11 @@ def build_verify_deps(root: Path) -> VerifyDeps:
         data=default_provider(root / "cache" / "prices", UNIVERSE),
         reports=JsonVerificationReportStore(root),
     )
+
+
+def build_etf_bars(cache_dir: Path) -> EtfBarsProvider:
+    """yfinance ETF bars (``auto_adjust``) behind the on-disk cache at ``cache_dir``."""
+    return CachingEtfBars(YFinanceEtfBars(), cache_dir)
 
 
 def build_backtest_deps(
@@ -680,6 +695,98 @@ def backtest_run(
     except Exception as exc:
         _fail(f"{type(exc).__name__}: {exc}", exc)
     typer.echo(_backtest_summary(report, data, path, coverage, coverage_path))
+
+
+@app.command("static-mix")
+def static_mix(
+    out: Annotated[
+        Path | None,
+        typer.Option("--out", help="Results JSON for research/validation; must not exist."),
+    ] = None,
+    period: Annotated[
+        Period,
+        typer.Option("--period", help="research (default), validation, or holdout."),
+    ] = Period.RESEARCH,
+    unseal_holdout: Annotated[
+        bool,
+        typer.Option(
+            "--unseal-holdout",
+            help="Open the 2023+ holdout: once, after a validation pass and the owner's go-ahead.",
+        ),
+    ] = False,
+    validation_results: Annotated[
+        Path | None,
+        typer.Option(
+            "--validation-results",
+            help="The validation results JSON; the holdout needs a passing verdict in it.",
+        ),
+    ] = None,
+    root: Annotated[
+        Path,
+        typer.Option(
+            "--root", help="Data root: ETF cache in cache/etf, holdout results in results/."
+        ),
+    ] = DEFAULT_STATIC_MIX_ROOT,
+) -> None:
+    """Run the pre-registered static risk-mix study for one period and write its results.
+
+    Research is the default; validation is its own invocation. The holdout is refused unless
+    --unseal-holdout is given with --validation-results holding a validation pass, and it
+    always writes to the fixed --root/HOLDOUT_RESULTS (write-once), so it can run only once.
+    Exit 0 with the verdicts and the results file, 1 on any failure.
+    """
+    try:
+        target = _results_path(out, period, unseal_holdout, validation_results, root)
+        if target.exists():
+            raise FileExistsError(f"{target} already exists")
+        report = run_static_mix(
+            build_etf_bars(root / "cache" / "etf"),
+            period,
+            latest=_yesterday_in_new_york(),
+            unseal_holdout=unseal_holdout,
+        )
+        body = json.dumps(dataclasses.asdict(report), indent=2, default=str)
+        atomic_create(target, lambda path: path.write_text(body, encoding="utf-8"))
+    except Exception as exc:
+        _fail(f"{type(exc).__name__}: {exc}", exc)
+    typer.echo(_static_mix_summary(report, target))
+
+
+def _results_path(
+    out: Path | None,
+    period: Period,
+    unseal_holdout: bool,
+    validation_results: Path | None,
+    root: Path,
+) -> Path:
+    """Where this run may write. Raises before anything is fetched."""
+    if period is not Period.HOLDOUT:
+        if out is None:
+            raise ValueError("--out is required for research and validation")
+        return out
+    window(period, unseal_holdout=unseal_holdout)  # HoldoutSealedError without the flag
+    if out is not None:
+        raise ValueError(f"holdout results always go to {root / HOLDOUT_RESULTS}; drop --out")
+    if validation_results is None or not _validation_passed(validation_results):
+        raise ValueError("--unseal-holdout needs --validation-results with a validation pass")
+    return root / HOLDOUT_RESULTS
+
+
+def _validation_passed(path: Path) -> bool:
+    """A full validation run (ending 2022-12-31) with a non-empty core and a passing verdict.
+
+    An unreadable or malformed file counts as no pass.
+    """
+    try:
+        body = json.loads(path.read_text(encoding="utf-8"))
+        return bool(
+            body.get("period") == "validation"
+            and body.get("end") == "2022-12-31"
+            and body.get("core")
+            and any(verdict.get("passed") for verdict in body.get("verdicts", []))
+        )
+    except (OSError, ValueError, AttributeError, TypeError):
+        return False
 
 
 @demo_app.command("build")
@@ -1156,3 +1263,15 @@ def _excess(value: float | None) -> str:
 
 def _ic(value: float | None) -> str:
     return "n/a" if value is None else f"{value:+.2f}"
+
+
+def _static_mix_summary(report: StaticMixReport, out: Path) -> str:
+    lines = [f"static mix, {report.period}: {report.start}..{report.end}"]
+    for verdict in report.verdicts:
+        failed = [check.name for check in verdict.checks if not check.passed]
+        outcome = "PASS" if verdict.passed else f"FAIL ({', '.join(failed)})"
+        lines.append(f"{verdict.candidate}: {outcome}")
+    if report.core is not None:
+        lines.append(f"core: {', '.join(report.core)}")
+    lines.append(f"results: {out}")
+    return "\n".join(lines)

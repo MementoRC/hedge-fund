@@ -1,0 +1,151 @@
+"""The static-mix CLI command (offline: build_etf_bars and the clock are monkeypatched)."""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, date, datetime
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from hedge_fund import cli
+from hedge_fund.adapters.data.etf_cache import CachingEtfBars
+from tests.etf_bars import FakeEtfBars, synthetic_bars
+
+runner = CliRunner()
+DATA = synthetic_bars(date(2005, 1, 3), date(2023, 6, 30))  # past 2023 for the holdout
+NOW = datetime(2023, 7, 3, 15, tzinfo=UTC)
+VALIDATION_PASS = {
+    "period": "validation",
+    "end": "2022-12-31",
+    "core": ["ERC5"],
+    "verdicts": [{"candidate": "IV5", "passed": False}, {"candidate": "ERC5", "passed": True}],
+}
+
+
+@pytest.fixture
+def fake(monkeypatch) -> FakeEtfBars:
+    bars = FakeEtfBars(DATA)
+    monkeypatch.setattr(cli, "build_etf_bars", lambda cache: bars)
+    monkeypatch.setattr(cli, "clock", lambda: NOW)
+    return bars
+
+
+def _holdout(root: Path) -> list[str]:
+    return ["static-mix", "--period", "holdout", "--unseal-holdout", "--root", str(root)]
+
+
+def _json(path: Path, body: dict) -> Path:
+    path.write_text(json.dumps(body), encoding="utf-8")
+    return path
+
+
+def test_static_mix_runs_the_research_period_by_default(fake, tmp_path):
+    out = tmp_path / "research.json"
+
+    result = runner.invoke(cli.app, ["static-mix", "--out", str(out)])
+
+    assert result.exit_code == 0, result.output
+    body = json.loads(out.read_text(encoding="utf-8"))
+    assert body["period"] == "research"
+    assert body["end"] == "2018-12-31"
+    assert body["core"] is None
+    assert [verdict["candidate"] for verdict in body["verdicts"]] == ["IV5", "ERC5"]
+    assert "static mix, research:" in result.stdout
+    assert "IV5: " in result.stdout
+    assert "core:" not in result.stdout
+    assert f"results: {out}" in result.stdout
+
+
+def test_research_and_validation_need_an_out_path(fake):
+    result = runner.invoke(cli.app, ["static-mix"])
+
+    assert result.exit_code == 1
+    assert "--out is required" in result.stderr
+    assert fake.calls == []
+
+
+def test_the_unsealed_holdout_runs_once_to_the_fixed_path(fake, tmp_path):
+    passed = _json(tmp_path / "validation.json", VALIDATION_PASS)
+    args = [*_holdout(tmp_path), "--validation-results", str(passed)]
+
+    first = runner.invoke(cli.app, args)
+    second = runner.invoke(cli.app, args)
+
+    assert first.exit_code == 0, first.output
+    body = json.loads((tmp_path / "results" / "static-mix-holdout.json").read_text("utf-8"))
+    assert body["period"] == "holdout"
+    assert "core: " in first.stdout
+    assert second.exit_code == 1
+    assert "already exists" in second.stderr
+    assert len(fake.calls) == 1
+
+
+def test_the_holdout_refuses_an_out_path(fake, tmp_path):
+    passed = _json(tmp_path / "validation.json", VALIDATION_PASS)
+    args = [
+        *_holdout(tmp_path),
+        "--validation-results",
+        str(passed),
+        "--out",
+        str(tmp_path / "h.json"),
+    ]
+
+    result = runner.invoke(cli.app, args)
+
+    assert result.exit_code == 1
+    assert "always go to" in result.stderr
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        None,
+        json.dumps({**VALIDATION_PASS, "verdicts": [{"candidate": "IV5", "passed": False}]}),
+        json.dumps({**VALIDATION_PASS, "period": "research"}),
+        json.dumps({**VALIDATION_PASS, "end": "2018-12-31"}),
+        json.dumps({**VALIDATION_PASS, "core": []}),
+        "not json",  # malformed file
+        "[]",  # valid JSON of the wrong shape
+    ],
+)
+def test_the_holdout_needs_a_recorded_validation_pass(fake, tmp_path, content):
+    args = _holdout(tmp_path)
+    if content is not None:
+        path = tmp_path / "validation.json"
+        path.write_text(content, encoding="utf-8")
+        args += ["--validation-results", str(path)]
+
+    result = runner.invoke(cli.app, args)
+
+    assert result.exit_code == 1
+    assert "needs --validation-results" in result.stderr
+    assert fake.calls == []
+
+
+def test_static_mix_refuses_the_sealed_holdout(fake, tmp_path):
+    out = tmp_path / "holdout.json"
+
+    result = runner.invoke(cli.app, ["static-mix", "--period", "holdout", "--out", str(out)])
+
+    assert result.exit_code == 1
+    assert "HoldoutSealedError" in result.stderr
+    assert fake.calls == []
+    assert not out.exists()
+
+
+def test_static_mix_refuses_an_existing_results_file(fake, tmp_path):
+    out = tmp_path / "research.json"
+    out.write_text("{}", encoding="utf-8")
+
+    result = runner.invoke(cli.app, ["static-mix", "--out", str(out)])
+
+    assert result.exit_code == 1
+    assert "already exists" in result.stderr
+    assert fake.calls == []
+
+
+def test_build_etf_bars_puts_yfinance_behind_the_cache(tmp_path):
+    assert isinstance(cli.build_etf_bars(tmp_path), CachingEtfBars)

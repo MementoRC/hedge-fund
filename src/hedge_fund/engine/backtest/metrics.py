@@ -48,6 +48,12 @@ def performance(nav: NavHistory) -> Performance:
     )
 
 
+def max_drawdown(nav: NavHistory) -> float:
+    """Largest peak-to-trough fall of a validated ``nav``, as a positive fraction."""
+    _validate_curve(nav)
+    return _max_drawdown(nav)[0]
+
+
 def beta(nav: NavHistory, benchmark: NavHistory) -> float | None:
     """``cov(r, b) / var(b)`` of daily returns; None when the benchmark has no variance."""
     if [point.date for point in nav] != [point.date for point in benchmark]:

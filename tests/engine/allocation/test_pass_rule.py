@@ -118,6 +118,26 @@ def test_margins_fail_when_only_the_raw_metrics_pass():
     assert not research_verdict("IV5", matched_fails, [_cmp(WINNER), _cmp(WINNER)]).passed
 
 
+RAW_G100 = _metrics(cagr=0.08, sharpe=1.0, calmar=0.6)
+
+
+def test_margins_use_the_matched_baseline_when_the_baseline_was_blended():
+    blended_g100 = _cmp(WINNER, RAW_G100, blended=Side.BASELINE, matched_baseline=BASE)
+
+    assert margin_checks(blended_g100) == MARGINS_PASS
+
+
+def test_holdout_cagr_uses_the_matched_baseline_when_the_baseline_was_blended():
+    blended_g100 = _cmp(
+        _metrics(cagr=0.07, drawdown=0.10),
+        RAW_G100,
+        blended=Side.BASELINE,
+        matched_baseline=BASE,
+    )
+
+    assert _checks(holdout_verdict("IV5", blended_g100))["matched_cagr"] is True
+
+
 @pytest.mark.parametrize("count", [0, 1, 3])
 def test_research_needs_exactly_two_neighbours(count):
     with pytest.raises(ValueError, match="exactly 2 neighbours"):

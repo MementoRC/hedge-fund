@@ -34,7 +34,7 @@ class CachingEtfBars:
     A request the cache does not cover is refetched for the requested tickers over the union of
     the requested and cached ranges and replaces the whole cache: adjusted prices are restated
     after every dividend, so fetches are never spliced. Coverage ends at most yesterday (New
-    York), so a bar of today is refetched later. Unreadable cache files count as a miss.
+    York), so a bar of today is refetched later. Unreadable cache files, or files that lack a ticker the coverage claims, count as a miss.
     """
 
     def __init__(
@@ -48,7 +48,10 @@ class CachingEtfBars:
         requested = list(tickers)
         cached = self._read()
         if cached is not None and cached.covers(requested, start, end):
-            return _slice(cached.bars, requested, start, end)
+            try:
+                return _slice(cached.bars, requested, start, end)
+            except KeyError:  # files and coverage disagree (a crash mid-write): a miss
+                cached = None
         if cached is None:
             fetch_start, fetch_end = start, end
         else:

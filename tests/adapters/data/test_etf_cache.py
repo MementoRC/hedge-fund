@@ -82,6 +82,24 @@ def test_a_new_ticker_refetches(tmp_path):
     assert list(bars.closes.columns) == ["SPY", "QQQ"]
 
 
+def test_parquet_files_missing_a_covered_ticker_are_a_miss(tmp_path):
+    fake = FakeEtfBars(DATA)
+    cache = _cache(fake, tmp_path)
+    span = (date(2024, 1, 1), date(2024, 1, 31))
+    cache.bars(["SPY", "SHY"], *span)
+    # a crash after the parquet writes but before coverage.json: old coverage, new files
+    only_spy = FakeEtfBars(DATA).bars(["SPY"], *span)
+    only_spy.opens.to_parquet(tmp_path / "etf" / "opens.parquet")
+    only_spy.closes.to_parquet(tmp_path / "etf" / "closes.parquet")
+
+    bars = cache.bars(["SPY", "SHY"], *span)
+
+    assert len(fake.calls) == 2
+    pd.testing.assert_frame_equal(
+        bars.closes, DATA.closes.loc["2024-01-01":"2024-01-31", ["SPY", "SHY"]], check_freq=False
+    )
+
+
 def test_a_corrupt_cache_is_a_miss(tmp_path):
     fake = FakeEtfBars(DATA)
     cache = _cache(fake, tmp_path)

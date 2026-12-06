@@ -33,7 +33,7 @@ class Window:
     end: date | None
 
 
-WINDOWS: Mapping[Period, Window] = {
+_WINDOWS: Mapping[Period, Window] = {
     Period.RESEARCH: Window(DATA_START, date(2018, 12, 31)),
     Period.VALIDATION: Window(date(2019, 1, 1), date(2022, 12, 31)),
     Period.HOLDOUT: Window(HOLDOUT_START, None),
@@ -47,7 +47,7 @@ def window(period: Period, *, unseal_holdout: bool = False) -> Window:
             f"the holdout ({HOLDOUT_START} onward) is sealed: open it once, after a validation "
             "pass and the owner's go-ahead, with the unseal flag"
         )
-    return WINDOWS[period]
+    return _WINDOWS[period]
 
 
 def visible(

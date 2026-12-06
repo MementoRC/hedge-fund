@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from datetime import date
+from pathlib import Path
 
 import pandas as pd
 import pytest
 
 from hedge_fund.domain.risk import NavPoint
+from hedge_fund.engine.allocation import periods
 from hedge_fund.engine.allocation.periods import (
     HOLDOUT_START,
     HoldoutSealedError,
@@ -25,6 +27,18 @@ DAILY = pd.DataFrame({"SPY": 1.0}, index=pd.date_range("2022-12-29", "2023-01-03
 def test_the_research_and_validation_windows():
     assert window(Period.RESEARCH) == Window(date(2005, 1, 1), date(2018, 12, 31))
     assert window(Period.VALIDATION) == Window(date(2019, 1, 1), date(2022, 12, 31))
+
+
+def test_the_period_table_is_private_and_used_only_inside_periods_py():
+    assert not hasattr(periods, "WINDOWS")
+    assert hasattr(periods, "_WINDOWS")
+    src = Path(periods.__file__).parents[2]
+    users = [
+        path.relative_to(src).as_posix()
+        for path in src.rglob("*.py")
+        if "WINDOWS" in path.read_text(encoding="utf-8")
+    ]
+    assert users == ["engine/allocation/periods.py"]
 
 
 def test_the_holdout_is_sealed_by_default():

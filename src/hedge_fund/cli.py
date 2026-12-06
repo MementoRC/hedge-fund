@@ -775,12 +775,14 @@ def _results_path(
 
     The holdout's file is fixed under the project root, whatever ``--root`` says.
     """
+    fixed = _project_root() / DEFAULT_STATIC_MIX_ROOT / HOLDOUT_RESULTS
     if period is not Period.HOLDOUT:
         if out is None:
             raise ValueError("--out is required for research and validation")
+        if out.resolve() == fixed.resolve():
+            raise ValueError(f"{fixed} is reserved for the holdout; choose another --out")
         return out
     window(period, unseal_holdout=unseal_holdout)  # HoldoutSealedError without the flag
-    fixed = _project_root() / DEFAULT_STATIC_MIX_ROOT / HOLDOUT_RESULTS
     if out is not None:
         raise ValueError(f"holdout results always go to {fixed}; drop --out")
     if validation_results is None or not _validation_passed(validation_results):
@@ -800,7 +802,9 @@ def _validation_passed(path: Path) -> bool:
         verdicts = body.get("verdicts")
         if not (isinstance(core, list) and core and isinstance(verdicts, list)):
             return False
-        if not all(isinstance(v, dict) for v in verdicts):
+        if not all(isinstance(v, dict) and isinstance(v.get("passed"), bool) for v in verdicts):
+            return False
+        if len(verdicts) != len(NEIGHBOURS):  # exactly one verdict per candidate
             return False
         passed = {v.get("candidate") for v in verdicts if v.get("passed") is True}
         return (

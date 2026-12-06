@@ -109,6 +109,18 @@ def test_the_holdout_results_stay_in_one_place_whatever_the_root(fake, tmp_path,
     assert len(fake.calls) == 1
 
 
+@pytest.mark.parametrize("period", ["research", "validation"])
+def test_research_and_validation_refuse_the_holdout_results_path(fake, project, period):
+    fixed = project / "data/results/static-mix-holdout.json"
+
+    result = runner.invoke(cli.app, ["static-mix", "--period", period, "--out", str(fixed)])
+
+    assert result.exit_code == 1
+    assert "reserved for the holdout" in result.stderr
+    assert fake.calls == []
+    assert not fixed.exists()
+
+
 def test_the_holdout_refuses_an_out_path(fake, tmp_path):
     passed = _json(tmp_path / "validation.json", VALIDATION_PASS)
     args = [
@@ -146,6 +158,21 @@ def test_the_holdout_refuses_an_out_path(fake, tmp_path):
             {
                 **VALIDATION_PASS,
                 "verdicts": [*VALIDATION_PASS["verdicts"], {"candidate": "X9", "passed": True}],
+            }
+        ),
+        json.dumps(  # duplicate verdicts for one candidate
+            {
+                **VALIDATION_PASS,
+                "verdicts": [*VALIDATION_PASS["verdicts"], {"candidate": "IV5", "passed": True}],
+            }
+        ),
+        json.dumps(  # a non-boolean verdict on a candidate outside the core
+            {
+                **VALIDATION_PASS,
+                "verdicts": [
+                    {"candidate": "IV5", "passed": "no"},
+                    {"candidate": "ERC5", "passed": True},
+                ],
             }
         ),
         json.dumps({**VALIDATION_PASS, "core": ["IV5"]}),  # a candidate that did not pass

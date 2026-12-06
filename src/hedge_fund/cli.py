@@ -23,7 +23,7 @@ import shutil
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
-from typing import Annotated, NoReturn
+from typing import Annotated, NoReturn, cast
 
 import typer
 
@@ -785,7 +785,7 @@ def _results_path(
 
 
 def _validation_passed(path: Path) -> bool:
-    """A full validation run (ending 2022-12-31) over exactly the configured candidates, with a
+    """A full validation run (ending on its window's last trading day) over exactly the configured candidates, with a
     non-empty core made only of candidates whose verdict passed.
 
     An unreadable or malformed file counts as no pass.
@@ -801,12 +801,22 @@ def _validation_passed(path: Path) -> bool:
         passed = {v.get("candidate") for v in verdicts if v.get("passed") is True}
         return (
             body.get("period") == "validation"
-            and body.get("end") == "2022-12-31"
+            and _ends_the_validation_window(body.get("end"))
             and {v.get("candidate") for v in verdicts} == set(NEIGHBOURS)
             and all(name in passed for name in core)
         )
     except (OSError, ValueError, AttributeError, TypeError):
         return False
+
+
+def _ends_the_validation_window(end: object) -> bool:
+    """An ISO date within the final 7 calendar days of the validation window (weekends, holidays)."""
+    try:
+        ended = date.fromisoformat(end)  # type: ignore[arg-type]
+    except (ValueError, TypeError):
+        return False
+    last = cast("date", window(Period.VALIDATION).end)  # only the holdout's end is open
+    return last - timedelta(days=7) < ended <= last
 
 
 @demo_app.command("build")

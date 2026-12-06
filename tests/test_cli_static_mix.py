@@ -11,6 +11,9 @@ from typer.testing import CliRunner
 
 from hedge_fund import cli
 from hedge_fund.adapters.data.etf_cache import CachingEtfBars
+from hedge_fund.engine.allocation.pass_rule import Verdict
+from hedge_fund.engine.allocation.periods import Period
+from hedge_fund.services import static_mix
 from tests.etf_bars import FakeEtfBars, synthetic_bars
 
 runner = CliRunner()
@@ -18,7 +21,7 @@ DATA = synthetic_bars(date(2005, 1, 3), date(2023, 6, 30))  # past 2023 for the 
 NOW = datetime(2023, 7, 3, 15, tzinfo=UTC)
 VALIDATION_PASS = {
     "period": "validation",
-    "end": "2022-12-31",
+    "end": "2022-12-30",
     "core": ["ERC5"],
     "verdicts": [{"candidate": "IV5", "passed": False}, {"candidate": "ERC5", "passed": True}],
 }
@@ -165,6 +168,39 @@ def test_a_written_validation_file_round_trips_through_the_holdout_gate(fake, tm
     assert holdout.exit_code == 1
     assert "needs --validation-results" in holdout.stderr
     assert len(fake.calls) == validation_calls
+
+
+def test_a_passing_validation_file_unseals_the_holdout(fake, tmp_path, monkeypatch):
+    # Only the pass/fail decision is forced; the report, the JSON and its end date stay real.
+    monkeypatch.setattr(
+        static_mix,
+        "validation_verdict",
+        lambda candidate, vs_g100, vs_g80, dsr: Verdict(candidate, Period.VALIDATION, True, ()),
+    )
+    out = tmp_path / "validation.json"
+    validation = runner.invoke(cli.app, ["static-mix", "--period", "validation", "--out", str(out)])
+    assert validation.exit_code == 0, validation.output
+    body = json.loads(out.read_text(encoding="utf-8"))
+    validation_calls = len(fake.calls)
+
+    holdout = runner.invoke(cli.app, [*_holdout(tmp_path), "--validation-results", str(out)])
+
+    assert body["end"] == "2022-12-30"  # the last trading day, not the window's Saturday end
+    assert body["core"] == ["IV5", "ERC5"]
+    assert holdout.exit_code == 0, holdout.output
+    assert (tmp_path / "results" / "static-mix-holdout.json").is_file()
+    assert len(fake.calls) > validation_calls
+
+
+@pytest.mark.parametrize("end", ["2022-11-30", "2023-01-03", "not-a-date"])
+def test_the_holdout_refuses_a_validation_end_outside_the_final_week(fake, tmp_path, end):
+    path = _json(tmp_path / "validation.json", {**VALIDATION_PASS, "end": end})
+
+    result = runner.invoke(cli.app, [*_holdout(tmp_path), "--validation-results", str(path)])
+
+    assert result.exit_code == 1
+    assert "needs --validation-results" in result.stderr
+    assert fake.calls == []
 
 
 def test_static_mix_refuses_the_sealed_holdout(fake, tmp_path):

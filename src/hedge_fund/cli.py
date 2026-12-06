@@ -737,6 +737,9 @@ def static_mix(
     Exit 0 with the verdicts and the results file, 1 on any failure.
     """
     try:
+        # A relative root is anchored to the project, so another cwd cannot open a fresh
+        # holdout location and sidestep the write-once guard.
+        root = root if root.is_absolute() else _project_root() / root
         target = _results_path(out, period, unseal_holdout, validation_results, root)
         if target.exists():
             raise FileExistsError(f"{target} already exists")
@@ -751,6 +754,14 @@ def static_mix(
     except Exception as exc:
         _fail(f"{type(exc).__name__}: {exc}", exc)
     typer.echo(_static_mix_summary(report, target))
+
+
+def _project_root() -> Path:
+    """The directory holding pixi.toml, found by walking up from this file."""
+    for parent in Path(__file__).resolve().parents:
+        if (parent / "pixi.toml").is_file():
+            return parent
+    raise FileNotFoundError("no pixi.toml above the hedge_fund package")
 
 
 def _results_path(

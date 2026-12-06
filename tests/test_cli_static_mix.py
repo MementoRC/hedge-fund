@@ -189,5 +189,37 @@ def test_static_mix_refuses_an_existing_results_file(fake, tmp_path):
     assert fake.calls == []
 
 
+def test_a_relative_root_resolves_from_the_project_root_not_the_cwd(fake, tmp_path, monkeypatch):
+    seen: list[Path] = []
+    monkeypatch.setattr(cli, "build_etf_bars", lambda cache: seen.append(cache) or fake)
+    project = Path(cli.__file__).resolve().parents[2]
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    default = runner.invoke(cli.app, ["static-mix", "--out", str(tmp_path / "a.json")])
+    relative = runner.invoke(
+        cli.app, ["static-mix", "--out", str(tmp_path / "b.json"), "--root", "store"]
+    )
+    absolute = runner.invoke(
+        cli.app, ["static-mix", "--out", str(tmp_path / "c.json"), "--root", str(tmp_path / "abs")]
+    )
+
+    assert (default.exit_code, relative.exit_code, absolute.exit_code) == (0, 0, 0)
+    assert seen == [
+        project / "data" / "cache" / "etf",
+        project / "store" / "cache" / "etf",
+        tmp_path / "abs" / "cache" / "etf",
+    ]
+    assert (project / "pixi.toml").is_file()
+
+
+def test_the_project_root_needs_a_pixi_toml_above_the_package(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "__file__", str(tmp_path / "pkg" / "cli.py"))
+
+    with pytest.raises(FileNotFoundError, match="pixi.toml"):
+        cli._project_root()
+
+
 def test_build_etf_bars_puts_yfinance_behind_the_cache(tmp_path):
     assert isinstance(cli.build_etf_bars(tmp_path), CachingEtfBars)

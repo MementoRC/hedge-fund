@@ -35,6 +35,14 @@ def fake(monkeypatch) -> FakeEtfBars:
     return bars
 
 
+@pytest.fixture
+def project(monkeypatch, tmp_path) -> Path:
+    """A stand-in project root, so a holdout run never writes into the real repo."""
+    root = tmp_path / "project"
+    monkeypatch.setattr(cli, "_project_root", lambda: root)
+    return root
+
+
 def _holdout(root: Path) -> list[str]:
     return ["static-mix", "--period", "holdout", "--unseal-holdout", "--root", str(root)]
 
@@ -69,7 +77,7 @@ def test_research_and_validation_need_an_out_path(fake):
     assert fake.calls == []
 
 
-def test_the_unsealed_holdout_runs_once_to_the_fixed_path(fake, tmp_path):
+def test_the_unsealed_holdout_runs_once_to_the_fixed_path(fake, tmp_path, project):
     passed = _json(tmp_path / "validation.json", VALIDATION_PASS)
     args = [*_holdout(tmp_path), "--validation-results", str(passed)]
 
@@ -77,9 +85,24 @@ def test_the_unsealed_holdout_runs_once_to_the_fixed_path(fake, tmp_path):
     second = runner.invoke(cli.app, args)
 
     assert first.exit_code == 0, first.output
-    body = json.loads((tmp_path / "results" / "static-mix-holdout.json").read_text("utf-8"))
+    body = json.loads((project / "data/results/static-mix-holdout.json").read_text("utf-8"))
     assert body["period"] == "holdout"
     assert "core: " in first.stdout
+    assert second.exit_code == 1
+    assert "already exists" in second.stderr
+    assert len(fake.calls) == 1
+
+
+def test_the_holdout_results_stay_in_one_place_whatever_the_root(fake, tmp_path, project):
+    passed = _json(tmp_path / "validation.json", VALIDATION_PASS)
+    first_root, second_root = tmp_path / "first", tmp_path / "second"
+
+    first = runner.invoke(cli.app, [*_holdout(first_root), "--validation-results", str(passed)])
+    second = runner.invoke(cli.app, [*_holdout(second_root), "--validation-results", str(passed)])
+
+    assert first.exit_code == 0, first.output
+    assert f"results: {project / 'data/results/static-mix-holdout.json'}" in first.stdout
+    assert not (first_root / "results").exists()
     assert second.exit_code == 1
     assert "already exists" in second.stderr
     assert len(fake.calls) == 1
@@ -170,7 +193,7 @@ def test_a_written_validation_file_round_trips_through_the_holdout_gate(fake, tm
     assert len(fake.calls) == validation_calls
 
 
-def test_a_passing_validation_file_unseals_the_holdout(fake, tmp_path, monkeypatch):
+def test_a_passing_validation_file_unseals_the_holdout(fake, tmp_path, monkeypatch, project):
     # Only the pass/fail decision is forced; the report, the JSON and its end date stay real.
     monkeypatch.setattr(
         static_mix,
@@ -188,7 +211,7 @@ def test_a_passing_validation_file_unseals_the_holdout(fake, tmp_path, monkeypat
     assert body["end"] == "2022-12-30"  # the last trading day, not the window's Saturday end
     assert body["core"] == ["IV5", "ERC5"]
     assert holdout.exit_code == 0, holdout.output
-    assert (tmp_path / "results" / "static-mix-holdout.json").is_file()
+    assert (project / "data/results/static-mix-holdout.json").is_file()
     assert len(fake.calls) > validation_calls
 
 

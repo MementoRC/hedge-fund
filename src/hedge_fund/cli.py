@@ -155,7 +155,7 @@ DEFAULT_BACKTEST_CASH = 100_000.0
 DEFAULT_DEMO_ROOT = Path("data", "demo")
 DEFAULT_SITE_OUT = Path("website", "docs", "generated")
 DEFAULT_STATIC_MIX_ROOT = Path("data")
-HOLDOUT_RESULTS = Path("results", "static-mix-holdout.json")  # under --root; fixed: runs once
+HOLDOUT_RESULTS = Path("results", "static-mix-holdout.json")  # under <project>/data: runs once
 _FAILED_LEGS = frozenset({SubmitStatus.ERROR, SubmitStatus.REJECTED})
 _SETTLE_EXIT: Mapping[SettleOutcome, int] = {
     SettleOutcome.CLEAN: 0,
@@ -725,7 +725,7 @@ def static_mix(
     root: Annotated[
         Path,
         typer.Option(
-            "--root", help="Data root: ETF cache in cache/etf, holdout results in results/."
+            "--root", help="Data root: the ETF cache in cache/etf."
         ),
     ] = DEFAULT_STATIC_MIX_ROOT,
 ) -> None:
@@ -733,14 +733,14 @@ def static_mix(
 
     Research is the default; validation is its own invocation. The holdout is refused unless
     --unseal-holdout is given with --validation-results holding a validation pass, and it
-    always writes to the fixed --root/HOLDOUT_RESULTS (write-once), so it can run only once.
+    always writes to <project>/data/HOLDOUT_RESULTS (write-once), so it can run only once.
     Exit 0 with the verdicts and the results file, 1 on any failure.
     """
     try:
         # A relative root is anchored to the project, so another cwd cannot open a fresh
         # holdout location and sidestep the write-once guard.
         root = root if root.is_absolute() else _project_root() / root
-        target = _results_path(out, period, unseal_holdout, validation_results, root)
+        target = _results_path(out, period, unseal_holdout, validation_results)
         if target.exists():
             raise FileExistsError(f"{target} already exists")
         report = run_static_mix(
@@ -769,19 +769,22 @@ def _results_path(
     period: Period,
     unseal_holdout: bool,
     validation_results: Path | None,
-    root: Path,
 ) -> Path:
-    """Where this run may write. Raises before anything is fetched."""
+    """Where this run may write. Raises before anything is fetched.
+
+    The holdout's file is fixed under the project root, whatever ``--root`` says.
+    """
     if period is not Period.HOLDOUT:
         if out is None:
             raise ValueError("--out is required for research and validation")
         return out
     window(period, unseal_holdout=unseal_holdout)  # HoldoutSealedError without the flag
+    fixed = _project_root() / DEFAULT_STATIC_MIX_ROOT / HOLDOUT_RESULTS
     if out is not None:
-        raise ValueError(f"holdout results always go to {root / HOLDOUT_RESULTS}; drop --out")
+        raise ValueError(f"holdout results always go to {fixed}; drop --out")
     if validation_results is None or not _validation_passed(validation_results):
         raise ValueError("--unseal-holdout needs --validation-results with a validation pass")
-    return root / HOLDOUT_RESULTS
+    return fixed
 
 
 def _validation_passed(path: Path) -> bool:

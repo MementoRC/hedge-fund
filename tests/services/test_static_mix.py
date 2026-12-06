@@ -173,6 +173,14 @@ def test_the_holdout_is_sealed_and_fetches_nothing():
     assert fake.calls == []
 
 
+def test_the_holdout_rejects_a_latest_before_its_start():
+    fake = FakeEtfBars(DATA)
+
+    with pytest.raises(ValueError, match="before the holdout start 2023-01-01"):
+        run_static_mix(fake, Period.HOLDOUT, latest=date(2022, 12, 31), unseal_holdout=True)
+    assert fake.calls == []
+
+
 def test_the_unsealed_holdout_runs_to_the_latest_day():
     fake = FakeEtfBars(DATA)
 

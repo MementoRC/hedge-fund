@@ -83,6 +83,8 @@ def run_static_mix(
     """
     span = window(period, unseal_holdout=unseal_holdout)
     end = latest if span.end is None else span.end
+    if end < span.start:
+        raise ValueError(f"latest {latest} is before the holdout start {span.start}")
     fetched = bars.bars(TICKERS, DATA_START, end)
     if period is not Period.HOLDOUT and any(
         bool((frame.index > pd.Timestamp(end)).any()) for frame in (fetched.opens, fetched.closes)

@@ -14,6 +14,7 @@ from hedge_fund.engine.backtest.metrics import (
     backtest_metrics,
     beta,
     daily_returns,
+    max_drawdown,
     performance,
     trading_costs,
 )
@@ -166,3 +167,7 @@ def test_backtest_metrics_assembles_the_parts():
     assert result.beta == beta(strategy, benchmark)
     assert result.costs == trading_costs(events, strategy)
     assert result.honesty == honesty((), events, strategy, flagged=("Q",), points=points)
+
+
+def test_max_drawdown_is_the_largest_fall_from_a_peak():
+    assert max_drawdown(_curve(100.0, 120.0, 90.0, 130.0, 117.0)) == pytest.approx(0.25)

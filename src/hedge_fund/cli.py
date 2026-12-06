@@ -733,7 +733,8 @@ def static_mix(
 
     Research is the default; validation is its own invocation. The holdout is refused unless
     --unseal-holdout is given with --validation-results holding a validation pass, and it
-    always writes to <project>/data/HOLDOUT_RESULTS (write-once), so it can run only once.
+    always writes to data/results/static-mix-holdout.json under the project root
+    (write-once), so it can run only once.
     Exit 0 with the verdicts and the results file, 1 on any failure.
     """
     try:

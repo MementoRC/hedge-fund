@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import date
 
+import numpy as np
 import pytest
 
 from hedge_fund.engine.allocation.backtest import first_signal_day, price_nav, simulate
@@ -100,7 +101,7 @@ def test_validation_deflates_against_the_six_trials_over_the_validation_window(m
     captured = []
 
     def spy(returns, trial_sharpes):
-        captured.append((len(returns), list(trial_sharpes)))
+        captured.append((len(returns), list(trial_sharpes), np.asarray(returns)))
         return 0.5
 
     monkeypatch.setattr(static_mix, "deflated_sharpe", spy)
@@ -125,10 +126,31 @@ def test_validation_deflates_against_the_six_trials_over_the_validation_window(m
         for rule in CANDIDATES
     ]
     validation_days = len(closes.loc[str(VALIDATION_START) :])
-    assert [count for count, _ in captured] == [validation_days, validation_days]  # no pre-2019
-    for _, trials in captured:
+    assert [count for count, _, _ in captured] == [validation_days, validation_days]  # no pre-2019
+    for _, trials, _ in captured:
         assert len(trials) == 6
         assert trials == pytest.approx(expected)
+
+    # An independent computation: simple returns by hand, no production helpers.
+    def simple(navs: list[float]) -> np.ndarray:
+        values = np.asarray(navs, dtype=float)
+        return values[1:] / values[:-1] - 1
+
+    rf_navs = [point.nav for point in rf]
+    by_hand = []
+    for rule in CANDIDATES:
+        nav = nav_window(
+            simulate(opens, closes, rule, start=start).nav, VALIDATION_START, VALIDATION_END
+        )
+        by_hand.append(simple([point.nav for point in nav]) - simple(rf_navs))
+    assert [rule.name for rule in CANDIDATES[:2]] == ["IV5", "ERC5"]  # the two that are tested
+    for (_, _, returns), series in zip(captured, by_hand, strict=False):
+        assert returns == pytest.approx(series)
+    # return_moments' Sharpe is per-period (not annualised): mean / std(ddof=1).
+    trials = captured[0][1]
+    for series in by_hand:
+        sharpe = float(np.mean(series) / np.std(series, ddof=1))
+        assert any(trial == pytest.approx(sharpe) for trial in trials)
 
 
 @pytest.mark.parametrize("unseal_holdout", [False, True])

@@ -17,6 +17,7 @@ from hedge_fund.services import static_mix
 from tests.etf_bars import FakeEtfBars, synthetic_bars
 
 runner = CliRunner()
+REAL_PROJECT_ROOT = cli._project_root
 DATA = synthetic_bars(date(2005, 1, 3), date(2023, 6, 30))  # past 2023 for the holdout
 NOW = datetime(2023, 7, 3, 15, tzinfo=UTC)
 VALIDATION_PASS = {
@@ -35,7 +36,7 @@ def fake(monkeypatch) -> FakeEtfBars:
     return bars
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def project(monkeypatch, tmp_path) -> Path:
     """A stand-in project root, so a holdout run never writes into the real repo."""
     root = tmp_path / "project"
@@ -226,6 +227,14 @@ def test_the_holdout_refuses_a_validation_end_outside_the_final_week(fake, tmp_p
     assert fake.calls == []
 
 
+@pytest.mark.parametrize(
+    ("end", "accepted"),
+    [("2022-12-24", False), ("2022-12-25", True), ("2022-12-31", True), ("2023-01-01", False)],
+)
+def test_the_validation_end_boundaries(end, accepted):
+    assert cli._ends_the_validation_window(end) is accepted
+
+
 def test_static_mix_refuses_the_sealed_holdout(fake, tmp_path):
     out = tmp_path / "holdout.json"
 
@@ -250,6 +259,7 @@ def test_static_mix_refuses_an_existing_results_file(fake, tmp_path):
 
 def test_a_relative_root_resolves_from_the_project_root_not_the_cwd(fake, tmp_path, monkeypatch):
     seen: list[Path] = []
+    monkeypatch.setattr(cli, "_project_root", REAL_PROJECT_ROOT)  # undo the autouse stand-in
     monkeypatch.setattr(cli, "build_etf_bars", lambda cache: seen.append(cache) or fake)
     project = Path(cli.__file__).resolve().parents[2]
     elsewhere = tmp_path / "elsewhere"
@@ -290,7 +300,7 @@ def test_the_project_root_needs_a_pixi_toml_above_the_package(tmp_path, monkeypa
     monkeypatch.setattr(cli, "__file__", str(tmp_path / "pkg" / "cli.py"))
 
     with pytest.raises(FileNotFoundError, match="pixi.toml"):
-        cli._project_root()
+        REAL_PROJECT_ROOT()
 
 
 def test_build_etf_bars_puts_yfinance_behind_the_cache(tmp_path):

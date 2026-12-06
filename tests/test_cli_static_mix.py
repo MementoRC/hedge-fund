@@ -109,6 +109,11 @@ def test_the_holdout_refuses_an_out_path(fake, tmp_path):
         json.dumps({**VALIDATION_PASS, "core": []}),
         "not json",  # malformed file
         "[]",  # valid JSON of the wrong shape
+        json.dumps({**VALIDATION_PASS, "verdicts": [{"candidate": "ERC5", "passed": "false"}]}),
+        json.dumps({**VALIDATION_PASS, "verdicts": [{"candidate": "ERC5", "passed": "true"}]}),
+        json.dumps({**VALIDATION_PASS, "core": "x"}),
+        json.dumps({**VALIDATION_PASS, "verdicts": {"candidate": "ERC5", "passed": True}}),
+        json.dumps({**VALIDATION_PASS, "verdicts": "passed"}),
     ],
 )
 def test_the_holdout_needs_a_recorded_validation_pass(fake, tmp_path, content):
@@ -123,6 +128,33 @@ def test_the_holdout_needs_a_recorded_validation_pass(fake, tmp_path, content):
     assert result.exit_code == 1
     assert "needs --validation-results" in result.stderr
     assert fake.calls == []
+
+
+def test_the_holdout_refuses_a_missing_validation_file(fake, tmp_path):
+    args = [*_holdout(tmp_path), "--validation-results", str(tmp_path / "absent.json")]
+
+    result = runner.invoke(cli.app, args)
+
+    assert result.exit_code == 1
+    assert "needs --validation-results" in result.stderr
+    assert fake.calls == []
+
+
+def test_a_written_validation_file_round_trips_through_the_holdout_gate(fake, tmp_path):
+    out = tmp_path / "validation.json"
+    validation = runner.invoke(cli.app, ["static-mix", "--period", "validation", "--out", str(out)])
+    assert validation.exit_code == 0, validation.output
+    body = json.loads(out.read_text(encoding="utf-8"))
+    validation_calls = len(fake.calls)
+
+    holdout = runner.invoke(cli.app, [*_holdout(tmp_path), "--validation-results", str(out)])
+
+    # The synthetic bars pass no candidate: the core falls back to G100, which is no pass.
+    assert body["core"] == ["G100"]
+    assert [verdict["passed"] for verdict in body["verdicts"]] == [False, False]
+    assert holdout.exit_code == 1
+    assert "needs --validation-results" in holdout.stderr
+    assert len(fake.calls) == validation_calls
 
 
 def test_static_mix_refuses_the_sealed_holdout(fake, tmp_path):

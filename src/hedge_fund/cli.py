@@ -779,11 +779,15 @@ def _validation_passed(path: Path) -> bool:
     """
     try:
         body = json.loads(path.read_text(encoding="utf-8"))
+        core = body.get("core")
+        verdicts = body.get("verdicts")
         return bool(
             body.get("period") == "validation"
             and body.get("end") == "2022-12-31"
-            and body.get("core")
-            and any(verdict.get("passed") for verdict in body.get("verdicts", []))
+            and isinstance(core, list)
+            and len(core) > 0
+            and isinstance(verdicts, list)
+            and any(isinstance(v, dict) and v.get("passed") is True for v in verdicts)
         )
     except (OSError, ValueError, AttributeError, TypeError):
         return False

@@ -273,6 +273,19 @@ def test_a_relative_root_resolves_from_the_project_root_not_the_cwd(fake, tmp_pa
     assert (project / "pixi.toml").is_file()
 
 
+def test_the_holdout_has_its_own_etf_cache(fake, tmp_path, project, monkeypatch):
+    seen: list[Path] = []
+    monkeypatch.setattr(cli, "build_etf_bars", lambda cache: seen.append(cache) or fake)
+    passed = _json(tmp_path / "validation.json", VALIDATION_PASS)
+    out = tmp_path / "validation-run.json"
+
+    validation = runner.invoke(cli.app, ["static-mix", "--period", "validation", "--out", str(out)])
+    holdout = runner.invoke(cli.app, [*_holdout(tmp_path), "--validation-results", str(passed)])
+
+    assert (validation.exit_code, holdout.exit_code) == (0, 0)
+    assert seen == [project / "data" / "cache" / "etf", tmp_path / "cache" / "etf-holdout"]
+
+
 def test_the_project_root_needs_a_pixi_toml_above_the_package(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "__file__", str(tmp_path / "pkg" / "cli.py"))
 

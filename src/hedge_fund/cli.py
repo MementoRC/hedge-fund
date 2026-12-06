@@ -725,7 +725,7 @@ def static_mix(
     root: Annotated[
         Path,
         typer.Option(
-            "--root", help="Data root: the ETF cache in cache/etf."
+            "--root", help="Data root: ETF cache in cache/etf (holdout: cache/etf-holdout)."
         ),
     ] = DEFAULT_STATIC_MIX_ROOT,
 ) -> None:
@@ -744,7 +744,7 @@ def static_mix(
         if target.exists():
             raise FileExistsError(f"{target} already exists")
         report = run_static_mix(
-            build_etf_bars(root / "cache" / "etf"),
+            build_etf_bars(root / "cache" / ("etf-holdout" if period is Period.HOLDOUT else "etf")),
             period,
             latest=_yesterday_in_new_york(),
             unseal_holdout=unseal_holdout,

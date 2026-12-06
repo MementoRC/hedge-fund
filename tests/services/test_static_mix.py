@@ -139,6 +139,16 @@ def test_a_research_run_rejects_bars_past_its_end_whatever_the_flag(unseal_holdo
         )
 
 
+def test_validation_cannot_see_anything_dated_2023_or_later():
+    pre_2023 = EtfBars(DATA.opens.loc[:"2022-12-31"], DATA.closes.loc[:"2022-12-31"])
+    full, cut = FakeEtfBars(DATA), FakeEtfBars(pre_2023)
+
+    report = run_static_mix(full, Period.VALIDATION, latest=LATEST)
+
+    assert report == run_static_mix(cut, Period.VALIDATION, latest=LATEST)
+    assert [call[2] for call in full.calls + cut.calls] == [VALIDATION_END] * 2
+
+
 @pytest.mark.parametrize("unseal_holdout", [False, True])
 def test_a_validation_run_rejects_bars_from_2023_on_whatever_the_flag(unseal_holdout):
     with pytest.raises(HoldoutSealedError, match="past 2022-12-31"):

@@ -139,6 +139,14 @@ def test_a_research_run_rejects_bars_past_its_end_whatever_the_flag(unseal_holdo
         )
 
 
+@pytest.mark.parametrize("unseal_holdout", [False, True])
+def test_a_validation_run_rejects_bars_from_2023_on_whatever_the_flag(unseal_holdout):
+    with pytest.raises(HoldoutSealedError, match="past 2022-12-31"):
+        run_static_mix(
+            LeakyBars(DATA), Period.VALIDATION, latest=LATEST, unseal_holdout=unseal_holdout
+        )
+
+
 def test_leaked_opens_alone_are_rejected():
     closes_to_2018 = DATA.closes.loc[:"2018-12-31"]
     leaky = LeakyBars(EtfBars(DATA.opens, closes_to_2018))

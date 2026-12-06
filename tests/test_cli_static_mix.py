@@ -114,6 +114,16 @@ def test_the_holdout_refuses_an_out_path(fake, tmp_path):
         json.dumps({**VALIDATION_PASS, "core": "x"}),
         json.dumps({**VALIDATION_PASS, "verdicts": {"candidate": "ERC5", "passed": True}}),
         json.dumps({**VALIDATION_PASS, "verdicts": "passed"}),
+        json.dumps({**VALIDATION_PASS, "verdicts": [{"candidate": "ERC5", "passed": True}]}),
+        json.dumps(
+            {
+                **VALIDATION_PASS,
+                "verdicts": [*VALIDATION_PASS["verdicts"], {"candidate": "X9", "passed": True}],
+            }
+        ),
+        json.dumps({**VALIDATION_PASS, "core": ["IV5"]}),  # a candidate that did not pass
+        json.dumps({**VALIDATION_PASS, "core": ["ERC5", "G100"]}),  # not a candidate
+        json.dumps({**VALIDATION_PASS, "verdicts": ["IV5", "ERC5"]}),
     ],
 )
 def test_the_holdout_needs_a_recorded_validation_pass(fake, tmp_path, content):

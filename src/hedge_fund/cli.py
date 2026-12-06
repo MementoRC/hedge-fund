@@ -115,6 +115,7 @@ from hedge_fund.domain.verification import (
     VerifyOutcome,
 )
 from hedge_fund.engine.allocation.periods import Period, window
+from hedge_fund.engine.allocation.rules import NEIGHBOURS
 from hedge_fund.engine.backtest.calendar import in_window, rebalance_days, trading_days
 from hedge_fund.engine.backtest.coverage import CoverageReport
 from hedge_fund.engine.backtest.membership import (
@@ -773,7 +774,8 @@ def _results_path(
 
 
 def _validation_passed(path: Path) -> bool:
-    """A full validation run (ending 2022-12-31) with a non-empty core and a passing verdict.
+    """A full validation run (ending 2022-12-31) over exactly the configured candidates, with a
+    non-empty core made only of candidates whose verdict passed.
 
     An unreadable or malformed file counts as no pass.
     """
@@ -781,13 +783,16 @@ def _validation_passed(path: Path) -> bool:
         body = json.loads(path.read_text(encoding="utf-8"))
         core = body.get("core")
         verdicts = body.get("verdicts")
-        return bool(
+        if not (isinstance(core, list) and core and isinstance(verdicts, list)):
+            return False
+        if not all(isinstance(v, dict) for v in verdicts):
+            return False
+        passed = {v.get("candidate") for v in verdicts if v.get("passed") is True}
+        return (
             body.get("period") == "validation"
             and body.get("end") == "2022-12-31"
-            and isinstance(core, list)
-            and len(core) > 0
-            and isinstance(verdicts, list)
-            and any(isinstance(v, dict) and v.get("passed") is True for v in verdicts)
+            and {v.get("candidate") for v in verdicts} == set(NEIGHBOURS)
+            and all(name in passed for name in core)
         )
     except (OSError, ValueError, AttributeError, TypeError):
         return False

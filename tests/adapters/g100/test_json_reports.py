@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 import math
+import os
+from collections.abc import Callable
 from datetime import date, datetime
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -218,6 +221,160 @@ def test_a_non_json_file_in_runs_is_ignored(tmp_path: Path) -> None:
     (tmp_path / "runs" / "notes.txt").write_text("not a report", encoding="utf-8")
 
     assert len(store.load_all()) == 1
+
+
+def test_reports_load_by_started_at_not_by_file_name(tmp_path: Path) -> None:
+    store = JsonG100ReportStore(tmp_path)
+    # The later as_of started first: its file name sorts last, started_at sorts it first.
+    started_first = report(
+        status=G100Status.ERROR,
+        as_of=date(2025, 4, 30),
+        started_at=datetime(2025, 3, 31, 23, 30, tzinfo=ZoneInfo("UTC")),
+    )
+    started_second = report(
+        status=G100Status.SUBMITTED,
+        as_of=date(2025, 3, 31),
+        started_at=datetime(2025, 4, 30, 23, 30, tzinfo=ZoneInfo("UTC")),
+    )
+    store.save(started_second)
+    store.save(started_first)
+
+    assert store.load_all() == (started_first, started_second)
+
+
+def test_non_finite_floats_round_trip(tmp_path: Path) -> None:
+    store = JsonG100ReportStore(tmp_path)
+    store.save(
+        report(
+            violations=(
+                Violation("a", math.inf, -math.inf, "d"),
+                Violation("b", -math.inf, math.inf, "d"),
+            )
+        )
+    )
+
+    (loaded,) = store.load_all()
+
+    assert [(v.observed, v.limit) for v in loaded.violations] == [
+        (math.inf, -math.inf),
+        (-math.inf, math.inf),
+    ]
+
+
+def _stored_mutation(
+    tmp_path: Path, mutate: Callable[[dict[str, Any]], None]
+) -> JsonG100ReportStore:
+    store = JsonG100ReportStore(tmp_path)
+    store.save(_full())
+    (path,) = (tmp_path / "runs").glob("*.json")
+    body = json.loads(path.read_text(encoding="utf-8"))
+    mutate(body)
+    path.write_text(json.dumps(body), encoding="utf-8")
+    return store
+
+
+def _set(path: tuple[Any, ...], value: Any) -> Callable[[dict[str, Any]], None]:
+    def mutate(body: dict[str, Any]) -> None:
+        node: Any = body
+        for step in path[:-1]:
+            node = node[step]
+        node[path[-1]] = value
+
+    return mutate
+
+
+def _drop(path: tuple[Any, ...]) -> Callable[[dict[str, Any]], None]:
+    def mutate(body: dict[str, Any]) -> None:
+        node: Any = body
+        for step in path[:-1]:
+            node = node[step]
+        del node[path[-1]]
+
+    return mutate
+
+
+_ORDER = ("planned_orders", "orders", 0)
+_LEG = ("orders", 0)
+_LEG_ORDER = ("orders", 0, "request", "order")
+
+_MALFORMED = {
+    "float as str": _set(("pre_trade_equity",), "100000"),
+    "nested float as str": _set(("tracking", "sim_nav"), "1.0"),
+    "float key map as str": _set(("reference_prices", "SPY"), "500"),
+    "float beyond range": _set(("reference_prices", "SPY"), 10**400),
+    "int as str": _set(("holdings", 0, "shares"), "304"),
+    "int as bool": _set(("holdings", 0, "shares"), True),
+    "nested int as bool": _set((*_ORDER, "shares"), True),
+    "optional int as bool": _set(("delay_weekdays",), True),
+    "bool as int": _set(("late",), 1),
+    "missing nested key": _drop((*_LEG, "request", "client_order_id")),
+    "missing plan key": _drop((*_ORDER, "ref_price")),
+    "missing top key": _drop(("tracking_excluded",)),
+    "unknown status": _set(("status",), "bogus"),
+    "unknown approval": _set(("approval",), "bogus"),
+    "unknown leg status": _set((*_LEG, "status"), "bogus"),
+    "unknown action": _set((*_LEG_ORDER, "action"), "bogus"),
+    "offset-less datetime": _set(("started_at",), "2025-03-31T23:30:00"),
+    "date as int": _set(("as_of",), 20250331),
+    "client ids as a string": _set(("planned_client_order_ids",), "abc"),
+    "client ids with a non-string": _set(("planned_client_order_ids",), ["a", 1]),
+    "skipped as a list": _set(("planned_orders", "skipped"), ["ab"]),
+    "skipped with a non-string value": _set(("planned_orders", "skipped"), {"SHY": 1}),
+    "error as int": _set(("error",), 5),
+    "failed_stage as int": _set(("failed_stage",), 5),
+    "ticker as int": _set((*_LEG_ORDER, "ticker"), 5),
+    "client_order_id as int": _set((*_LEG, "request", "client_order_id"), 5),
+    "broker_order_id as int": _set((*_LEG, "broker_order_id"), 5),
+    "reason as int": _set((*_LEG, "reason"), 5),
+    "blocked as int": _set(("planned_orders", "blocked"), 5),
+    "detail as int": _set(("violations", 0, "detail"), 5),
+    "check as int": _set(("violations", 0, "check"), 5),
+    "holding ticker as int": _set(("holdings", 0, "ticker"), 5),
+    "tracking reason as int": _set(("tracking", "reason"), 5),
+}
+
+
+@pytest.mark.parametrize("mutate", _MALFORMED.values(), ids=_MALFORMED.keys())
+def test_malformed_fields_raise_a_value_error_naming_the_file(
+    tmp_path: Path, mutate: Callable[[dict[str, Any]], None]
+) -> None:
+    store = _stored_mutation(tmp_path, mutate)
+
+    with pytest.raises(ValueError, match=r"\.json: unreadable G100 report"):
+        store.load_all()
+
+
+def test_extra_keys_are_ignored(tmp_path: Path) -> None:
+    def add(body: dict[str, Any]) -> None:
+        body["future_field"] = 1
+        body["orders"][0]["future_field"] = 2
+        body["tracking"]["future_field"] = 3
+
+    store = _stored_mutation(tmp_path, add)
+
+    assert store.load_all() == (_full(),)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any file")
+def test_an_unreadable_file_is_a_value_error_naming_it(tmp_path: Path) -> None:
+    store = JsonG100ReportStore(tmp_path)
+    store.save(report())
+    (path,) = (tmp_path / "runs").glob("*.json")
+    path.chmod(0)
+    try:
+        with pytest.raises(ValueError, match=r"\.json: unreadable G100 report: PermissionError"):
+            store.load_all()
+    finally:
+        path.chmod(0o600)
+
+
+def test_a_report_that_would_not_decode_is_refused_at_save(tmp_path: Path) -> None:
+    naive = report(started_at=datetime(2025, 3, 31, 23, 30))
+
+    with pytest.raises(ValueError, match="would not decode"):
+        JsonG100ReportStore(tmp_path).save(naive)
+
+    assert not (tmp_path / "runs").exists()
 
 
 def test_a_missing_runs_directory_loads_nothing(tmp_path: Path) -> None:

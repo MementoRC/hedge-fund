@@ -49,7 +49,14 @@ class JsonG100ReportStore:
         stamp = report.started_at.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
         day = UNRESOLVED if report.as_of is None else report.as_of.isoformat()
         path = self._dir / f"{day}_{stamp}.json"
-        body = json.dumps(jsonable(report), indent=2, allow_nan=False)
+        encoded = jsonable(report)
+        try:
+            decode_g100_report(json.loads(json.dumps(encoded, allow_nan=False)))
+        except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:
+            raise ValueError(
+                f"{path.name}: G100 report would not decode: {type(exc).__name__}: {exc}"
+            ) from exc
+        body = json.dumps(encoded, indent=2, allow_nan=False)
         try:
             atomic_create(path, lambda tmp: tmp.write_text(body, encoding="utf-8"))
         except FileExistsError as exc:
@@ -63,7 +70,7 @@ class JsonG100ReportStore:
         for path in sorted(self._dir.glob("*.json")):
             try:
                 reports.append(decode_g100_report(json.loads(path.read_text(encoding="utf-8"))))
-            except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            except (KeyError, TypeError, ValueError, AttributeError, OverflowError, OSError) as exc:
                 raise ValueError(
                     f"{path.name}: unreadable G100 report: {type(exc).__name__}: {exc}"
                 ) from exc
@@ -96,20 +103,44 @@ def decode_g100_report(obj: Mapping[str, Any]) -> G100Report:
         pre_trade_equity=decode_optional(obj["pre_trade_equity"], decode_float),
         equity_observed_at=decode_optional(obj["equity_observed_at"], decode_instant),
         holdings=tuple(
-            Holding(ticker=item["ticker"], shares=decode_int(item["shares"]))
+            Holding(ticker=_str(item["ticker"]), shares=decode_int(item["shares"]))
             for item in obj["holdings"]
         ),
         reference_prices=_floats(obj["reference_prices"]),
         planned_orders=decode_optional(obj["planned_orders"], _plan),
         orders=tuple(_leg(item) for item in obj["orders"]),
-        planned_client_order_ids=tuple(obj["planned_client_order_ids"]),
+        planned_client_order_ids=_strings(obj["planned_client_order_ids"]),
         execution_interrupted=decode_bool(obj["execution_interrupted"]),
         violations=tuple(_violation(item) for item in obj["violations"]),
         approval=Approval(obj["approval"]),
         tracking=decode_optional(obj["tracking"], _tracking),
-        failed_stage=obj["failed_stage"],
-        error=obj["error"],
+        failed_stage=_optional_str(obj["failed_stage"]),
+        error=_optional_str(obj["error"]),
     )
+
+
+def _str(value: Any) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"expected a string, got {value!r}")
+    return value
+
+
+def _optional_str(value: Any) -> str | None:
+    return decode_optional(value, _str)
+
+
+def _strings(value: Any) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise TypeError(f"expected a list of strings, got {value!r}")
+    return tuple(value)
+
+
+def _str_map(value: Any) -> dict[str, str]:
+    if not isinstance(value, dict) or not all(
+        isinstance(key, str) and isinstance(item, str) for key, item in value.items()
+    ):
+        raise TypeError(f"expected a string-to-string object, got {value!r}")
+    return dict(value)
 
 
 def _floats(obj: Mapping[str, Any]) -> dict[str, float]:
@@ -118,7 +149,7 @@ def _floats(obj: Mapping[str, Any]) -> dict[str, float]:
 
 def _order(obj: Mapping[str, Any]) -> Order:
     return Order(
-        ticker=obj["ticker"],
+        ticker=_str(obj["ticker"]),
         action=OrderAction(obj["action"]),
         shares=decode_int(obj["shares"]),
         ref_price=decode_float(obj["ref_price"]),
@@ -130,9 +161,9 @@ def _plan(obj: Mapping[str, Any]) -> OrderPlan:
     return OrderPlan(
         as_of=date.fromisoformat(obj["as_of"]),
         orders=tuple(_order(item) for item in obj["orders"]),
-        skipped=dict(obj["skipped"]),
+        skipped=_str_map(obj["skipped"]),
         residual_weight=_floats(obj["residual_weight"]),
-        blocked=obj["blocked"],
+        blocked=_optional_str(obj["blocked"]),
     )
 
 
@@ -140,27 +171,27 @@ def _leg(obj: Mapping[str, Any]) -> G100Leg:
     request = obj["request"]
     return G100Leg(
         request=OrderRequest(
-            order=_order(request["order"]), client_order_id=request["client_order_id"]
+            order=_order(request["order"]), client_order_id=_str(request["client_order_id"])
         ),
         status=decode_optional(obj["status"], SubmitStatus),
-        broker_order_id=obj["broker_order_id"],
-        reason=obj["reason"],
+        broker_order_id=_optional_str(obj["broker_order_id"]),
+        reason=_optional_str(obj["reason"]),
     )
 
 
 def _violation(obj: Mapping[str, Any]) -> Violation:
     return Violation(
-        check=obj["check"],
+        check=_str(obj["check"]),
         observed=decode_float(obj["observed"]),
         limit=decode_float(obj["limit"]),
-        detail=obj["detail"],
+        detail=_str(obj["detail"]),
     )
 
 
 def _tracking(obj: Mapping[str, Any]) -> G100Tracking | TrackingExcluded:
     if "reason" in obj:
         return TrackingExcluded(
-            reason=obj["reason"],
+            reason=_str(obj["reason"]),
             inception_as_of=decode_optional(obj["inception_as_of"], date.fromisoformat),
             inception_equity=decode_optional(obj["inception_equity"], decode_float),
         )

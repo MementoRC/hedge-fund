@@ -8,6 +8,7 @@ import pytest
 
 from hedge_fund.domain.execution import SubmitStatus
 from hedge_fund.domain.g100 import G100Report, G100Status
+from hedge_fund.domain.orders import OrderPlan
 from hedge_fund.engine.ledger.g100_submitted import counts_as_submitted, g100_submitted_orders
 from tests.g100_factories import STARTED, leg, report
 
@@ -55,6 +56,85 @@ def test_every_planned_id_of_an_interrupted_submission_is_unacknowledged() -> No
 
     assert sorted(orders) == sorted(_ids(*legs))
     assert not any(order.acknowledged for order in orders.values())
+
+
+def _plan(*legs) -> OrderPlan:
+    return OrderPlan(
+        as_of=date(2025, 3, 31),
+        orders=tuple(item.request.order for item in legs),
+        skipped={},
+        residual_weight={},
+        blocked=None,
+    )
+
+
+def test_a_planned_id_with_no_leg_needs_a_fill_built_from_the_plan() -> None:
+    planned = leg("SPY", None)
+    interrupted = report(
+        status=G100Status.INTERRUPTED,
+        orders=(),
+        planned_orders=_plan(planned),
+        planned_client_order_ids=(planned.request.client_order_id,),
+        execution_interrupted=True,
+    )
+
+    [order] = g100_submitted_orders([interrupted]).values()
+
+    assert (order.request, order.acknowledged, order.cycle_as_of) == (
+        planned.request,
+        False,
+        date(2025, 3, 31),
+    )
+
+
+def test_a_planned_id_whose_leg_was_rejected_still_needs_a_fill_when_interrupted() -> None:
+    rejected = leg("SPY", SubmitStatus.REJECTED)
+    interrupted = report(
+        status=G100Status.INTERRUPTED,
+        orders=(rejected,),
+        planned_client_order_ids=(rejected.request.client_order_id,),
+        execution_interrupted=True,
+    )
+
+    [order] = g100_submitted_orders([interrupted]).values()
+
+    assert (order.request, order.acknowledged) == (rejected.request, False)
+
+
+def test_a_planned_id_that_was_acknowledged_stays_acknowledged_when_interrupted() -> None:
+    accepted = leg("SPY", SubmitStatus.ACCEPTED)
+    interrupted = report(
+        status=G100Status.INTERRUPTED,
+        orders=(accepted,),
+        planned_client_order_ids=(accepted.request.client_order_id,),
+        execution_interrupted=True,
+    )
+
+    [order] = g100_submitted_orders([interrupted]).values()
+
+    assert order.acknowledged is True
+
+
+def test_a_planned_id_with_no_leg_and_no_usable_plan_cannot_be_built_and_is_skipped() -> None:
+    blocked_with_orders = OrderPlan(
+        as_of=date(2025, 3, 31),
+        orders=(leg("SPY", None).request.order,),
+        skipped={},
+        residual_weight={},
+        blocked="BLOCKED_VETO",
+    )
+    interrupted = report(
+        status=G100Status.INTERRUPTED,
+        planned_orders=blocked_with_orders,
+        planned_client_order_ids=("hf-2025-03-31-SPY-buy-10",),
+        execution_interrupted=True,
+    )
+
+    assert g100_submitted_orders([interrupted]) == {}
+    assert (
+        g100_submitted_orders([report(execution_interrupted=True, planned_client_order_ids=("x",))])
+        == {}
+    )
 
 
 def test_unsent_legs_outside_the_planned_ids_of_an_interrupted_run_need_no_fill() -> None:
@@ -155,6 +235,43 @@ def test_a_later_unacknowledged_report_does_not_demote_an_acknowledged_leg() -> 
             id="interrupted-submission",
         ),
         pytest.param(report(status=G100Status.INTERRUPTED), False, id="interrupted-nothing-sent"),
+        pytest.param(
+            report(status=G100Status.ERROR, orders=(leg("SPY", SubmitStatus.ACCEPTED),)),
+            True,
+            id="error-with-an-accepted-leg",
+        ),
+        pytest.param(
+            report(status=G100Status.ERROR, orders=(leg("SPY", SubmitStatus.DUPLICATE),)),
+            True,
+            id="error-with-a-duplicate-leg",
+        ),
+        pytest.param(
+            report(status=G100Status.ERROR, orders=(leg("SPY", SubmitStatus.REJECTED),)),
+            True,
+            id="error-with-a-rejected-leg",
+        ),
+        pytest.param(
+            report(
+                status=G100Status.INTERRUPTED,
+                orders=(leg("SPY", SubmitStatus.ACCEPTED),),
+                execution_interrupted=False,
+            ),
+            True,
+            id="interrupted-with-an-accepted-leg-not-flagged",
+        ),
+        pytest.param(
+            report(status=G100Status.ERROR, execution_interrupted=True),
+            True,
+            id="error-flagged-interrupted-no-legs",
+        ),
+        pytest.param(
+            report(status=G100Status.DRY_RUN, dry_run=False), False, id="dry-run-status-not-flagged"
+        ),
+        pytest.param(
+            report(status=G100Status.ERROR, as_of=None, orders=(leg("SPY", SubmitStatus.ERROR),)),
+            True,
+            id="unresolved-as-of-is-the-callers-filter",
+        ),
     ],
 )
 def test_which_runs_use_up_their_month(run: G100Report, used: bool) -> None:

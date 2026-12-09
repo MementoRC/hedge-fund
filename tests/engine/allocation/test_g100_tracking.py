@@ -396,6 +396,48 @@ def test_reports_without_as_of_or_equity_are_skipped() -> None:
     assert nav_points(reports) == {date(2025, 4, 30): 98_000.0}
 
 
+@pytest.mark.parametrize("function", [weight_drift, cash])
+@pytest.mark.parametrize("bad", [None, 0.0, -1.0, math.nan, math.inf])
+def test_every_g100_ticker_needs_a_usable_price(function, bad: float | None) -> None:  # type: ignore[no-untyped-def]
+    prices = {**PRICES, "GLD": bad}
+    if bad is None:
+        del prices["GLD"]
+
+    with pytest.raises(ValueError, match=r"no usable price for GLD"):
+        function((Holding("SPY", 1),), prices, 100_000.0)
+
+
+@pytest.mark.parametrize("function", [weight_drift, cash])
+@pytest.mark.parametrize("bad", [0.0, -1.0, math.nan, math.inf])
+def test_weight_drift_and_cash_need_a_usable_equity(function, bad: float) -> None:  # type: ignore[no-untyped-def]
+    with pytest.raises(ValueError, match="equity must be positive and finite"):
+        function((), PRICES, bad)
+
+
+@pytest.mark.parametrize("bad", [0.0, -1.0, math.nan, math.inf])
+def test_slippage_needs_a_usable_reference_price(bad: float) -> None:
+    with pytest.raises(ValueError, match="reference price must be positive and finite"):
+        slippage(_fill(OrderAction.BUY, 100.5), bad)
+
+
+def test_duplicate_holdings_are_summed_in_drift_and_cash() -> None:
+    split = (Holding("SPY", 20), Holding("SPY", 30), Holding("TLT", 300))
+    whole = (Holding("SPY", 50), Holding("TLT", 300))
+
+    assert weight_drift(split, PRICES, 100_000.0) == pytest.approx(
+        weight_drift(whole, PRICES, 100_000.0)
+    )
+    assert weight_drift(split, PRICES, 100_000.0)["SPY"] == pytest.approx(0.0)
+    assert cash(split, PRICES, 100_000.0) == pytest.approx(cash(whole, PRICES, 100_000.0))
+
+
+def test_duplicate_as_of_dates_are_not_a_change() -> None:
+    pairs = _pairs(MONTH_ENDS[:5], [0.0, 0.01, 0.03, 0.02, 0.04])
+    pairs.append(pairs[-1])
+
+    assert tracking_error(pairs) == pytest.approx(math.sqrt(0.0002) * math.sqrt(12))
+
+
 def test_a_zero_fill_has_no_slippage() -> None:
     with pytest.raises(ValueError, match="no slippage"):
         slippage(_fill(OrderAction.BUY, None), 100.0)

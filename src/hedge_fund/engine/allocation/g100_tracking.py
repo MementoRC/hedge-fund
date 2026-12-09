@@ -94,7 +94,11 @@ def weight_drift(
     holdings: Sequence[Holding], prices: Mapping[str, float], equity: float
 ) -> dict[str, float]:
     """Per G100 ticker: holding value at ``prices`` / ``equity`` minus its target (pre-trade)."""
-    held = {holding.ticker: holding.shares for holding in holdings}
+    _require_positive(equity, "equity")
+    _require_prices(prices)
+    held: dict[str, int] = {}
+    for holding in holdings:
+        held[holding.ticker] = held.get(holding.ticker, 0) + holding.shares
     return {
         ticker: held.get(ticker, 0) * prices[ticker] / equity - TARGETS[ticker]
         for ticker in G100_TICKERS
@@ -103,6 +107,8 @@ def weight_drift(
 
 def cash(holdings: Sequence[Holding], prices: Mapping[str, float], equity: float) -> float:
     """``equity`` minus shares x price over the holdings priced in ``prices`` (spec 4.5)."""
+    _require_positive(equity, "equity")
+    _require_prices(prices)
     return equity - sum(
         holding.shares * prices[holding.ticker] for holding in holdings if holding.ticker in prices
     )
@@ -112,6 +118,7 @@ def slippage(fill: Fill, ref_price: float) -> float:
     """``side_sign x (avg_price / ref_price - 1)``: +1 buy, -1 sell. ValueError for a zero fill."""
     if fill.avg_price is None:
         raise ValueError(f"{fill.client_order_id} filled nothing: no slippage")
+    _require_positive(ref_price, "reference price")
     side = 1.0 if fill.action in _BUY_SIDE else -1.0
     return side * (fill.avg_price / ref_price - 1)
 
@@ -162,6 +169,13 @@ def track(
 def _require_positive(value: float, what: str) -> None:
     if not (math.isfinite(value) and value > 0):
         raise ValueError(f"{what} must be positive and finite, got {value}")
+
+
+def _require_prices(prices: Mapping[str, float]) -> None:
+    for ticker in G100_TICKERS:
+        price = prices.get(ticker)
+        if price is None or not (math.isfinite(price) and price > 0):
+            raise ValueError(f"no usable price for {ticker}: {price!r}")
 
 
 def _log_ratio(pair: NavPair) -> float:

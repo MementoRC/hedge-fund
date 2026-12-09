@@ -31,10 +31,15 @@ def check(
     holdings at ``prices`` (a planned-cash guard: the paper account would allow margin);
     each target's post-trade value / ``equity`` within WEIGHT_TOLERANCE of its target, at
     ``prices`` (the as_of closes, residual cash excluded); no order above MAX_ORDER_WEIGHT of
-    ``equity``. ValueError for a non-positive equity.
+    ``equity``. ValueError for a non-positive equity, or for a missing, non-finite or
+    non-positive price for any target ticker.
     """
     if not equity > 0:
         raise ValueError(f"equity must be positive, got {equity}")
+    for ticker in sorted(TARGETS):
+        price = prices.get(ticker)
+        if price is None or not math.isfinite(price) or price <= 0:
+            raise ValueError(f"no usable price for {ticker}: {price!r}")
     held = {holding.ticker: holding.shares for holding in holdings}
     post = _post_trade(plan, held)
     found = [

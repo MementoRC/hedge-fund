@@ -98,12 +98,21 @@ def test_an_order_above_30_percent_of_equity_is_a_violation() -> None:
 
 
 def test_violations_are_sorted_and_nothing_is_repaired() -> None:
-    plan = _plan(_order("QQQ", BUY, 10))
+    plan = _plan(_order("QQQ", BUY, 1100))  # 110% of equity, above the 101,000 of cash
 
     checks = _checks(plan, (Holding("SPY", -10),))
 
-    assert checks == sorted(checks)
-    assert plan.orders == (_order("QQQ", BUY, 10),)
+    assert checks == [
+        "leverage",
+        "long_only:SPY",
+        "order_size:QQQ",
+        "ticker:QQQ",
+        "weight:GLD",
+        "weight:SHY",
+        "weight:SPY",
+        "weight:TLT",
+    ]
+    assert plan.orders == (_order("QQQ", BUY, 1100),)
 
 
 def test_a_weight_exactly_2pp_off_target_passes() -> None:
@@ -133,6 +142,18 @@ def test_sells_can_fund_buys_that_exceed_starting_cash() -> None:
     plan = _plan(_order("SPY", SELL, 250), _order("TLT", BUY, 250))
 
     assert check(plan, holdings, PRICES, EQUITY) == []
+
+
+@pytest.mark.parametrize("bad", [None, math.nan, math.inf, 0.0, -100.0])
+def test_a_missing_or_unusable_target_price_raises(bad: float | None) -> None:
+    prices = dict(PRICES)
+    if bad is None:
+        del prices["TLT"]
+    else:
+        prices["TLT"] = bad
+
+    with pytest.raises(ValueError, match="no usable price for TLT"):
+        check(_plan(), (), prices, EQUITY)
 
 
 def test_a_non_positive_equity_raises() -> None:

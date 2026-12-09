@@ -1,0 +1,178 @@
+"""G100 reports as write-once JSON files, one per run: ``<root>/runs/<as_of>_<start>.json``.
+
+``<start>`` is ``started_at`` in UTC as ``YYYYMMDDTHHMMSSZ``; a run refused before its as_of
+was resolved is filed under ``unresolved``. The body is ``jsonable(report)``; the decoder is
+its inverse. An unreadable report fails the load (fail closed: it may hold a sent order).
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from datetime import UTC, date
+from pathlib import Path
+from typing import Any
+
+from hedge_fund.adapters._json import (
+    decode_bool,
+    decode_float,
+    decode_instant,
+    decode_int,
+    decode_optional,
+    jsonable,
+)
+from hedge_fund.adapters.data._atomic import atomic_create
+from hedge_fund.domain.execution import OrderRequest, SubmitStatus
+from hedge_fund.domain.g100 import (
+    Approval,
+    G100Leg,
+    G100Report,
+    G100Status,
+    G100Tracking,
+    TrackingExcluded,
+)
+from hedge_fund.domain.orders import Holding, Order, OrderAction, OrderPlan
+from hedge_fund.domain.risk import Violation
+
+G100_RUNS_DIR = "runs"
+UNRESOLVED = "unresolved"
+
+
+class JsonG100ReportStore:
+    """G100ReportStore over ``<root>/runs``; writes go through ``atomic_create``."""
+
+    def __init__(self, root: Path) -> None:
+        self._dir = Path(root) / G100_RUNS_DIR
+
+    def save(self, report: G100Report) -> None:
+        """Write atomically; FileExistsError, writing nothing, if the name is taken."""
+        stamp = report.started_at.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
+        day = UNRESOLVED if report.as_of is None else report.as_of.isoformat()
+        path = self._dir / f"{day}_{stamp}.json"
+        body = json.dumps(jsonable(report), indent=2, allow_nan=False)
+        try:
+            atomic_create(path, lambda tmp: tmp.write_text(body, encoding="utf-8"))
+        except FileExistsError as exc:
+            raise FileExistsError(
+                f"{path}: a G100 report for a run started in this second exists"
+            ) from exc
+
+    def load_all(self) -> tuple[G100Report, ...]:
+        """Every ``runs/*.json`` by ``started_at``; ValueError naming a file that does not decode."""
+        reports: list[G100Report] = []
+        for path in sorted(self._dir.glob("*.json")):
+            try:
+                reports.append(decode_g100_report(json.loads(path.read_text(encoding="utf-8"))))
+            except (KeyError, TypeError, ValueError, AttributeError) as exc:
+                raise ValueError(
+                    f"{path.name}: unreadable G100 report: {type(exc).__name__}: {exc}"
+                ) from exc
+        return tuple(sorted(reports, key=lambda report: report.started_at))
+
+
+def holds_stock_reports(root: Path) -> bool:
+    """True when ``<root>/runs`` holds a stock cycle report (a JSON object with ``outcome``)."""
+    for path in sorted((Path(root) / G100_RUNS_DIR).glob("*.json")):
+        try:
+            body = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(body, dict) and "outcome" in body:
+            return True
+    return False
+
+
+def decode_g100_report(obj: Mapping[str, Any]) -> G100Report:
+    """The G100Report whose ``jsonable`` form is ``obj``; KeyError / TypeError / ValueError."""
+    return G100Report(
+        status=G100Status(obj["status"]),
+        as_of=decode_optional(obj["as_of"], date.fromisoformat),
+        started_at=decode_instant(obj["started_at"]),
+        finished_at=decode_instant(obj["finished_at"]),
+        dry_run=decode_bool(obj["dry_run"]),
+        late=decode_bool(obj["late"]),
+        tracking_excluded=decode_bool(obj["tracking_excluded"]),
+        delay_weekdays=decode_optional(obj["delay_weekdays"], decode_int),
+        pre_trade_equity=decode_optional(obj["pre_trade_equity"], decode_float),
+        equity_observed_at=decode_optional(obj["equity_observed_at"], decode_instant),
+        holdings=tuple(
+            Holding(ticker=item["ticker"], shares=decode_int(item["shares"]))
+            for item in obj["holdings"]
+        ),
+        reference_prices=_floats(obj["reference_prices"]),
+        planned_orders=decode_optional(obj["planned_orders"], _plan),
+        orders=tuple(_leg(item) for item in obj["orders"]),
+        planned_client_order_ids=tuple(obj["planned_client_order_ids"]),
+        execution_interrupted=decode_bool(obj["execution_interrupted"]),
+        violations=tuple(_violation(item) for item in obj["violations"]),
+        approval=Approval(obj["approval"]),
+        tracking=decode_optional(obj["tracking"], _tracking),
+        failed_stage=obj["failed_stage"],
+        error=obj["error"],
+    )
+
+
+def _floats(obj: Mapping[str, Any]) -> dict[str, float]:
+    return {str(key): decode_float(value) for key, value in obj.items()}
+
+
+def _order(obj: Mapping[str, Any]) -> Order:
+    return Order(
+        ticker=obj["ticker"],
+        action=OrderAction(obj["action"]),
+        shares=decode_int(obj["shares"]),
+        ref_price=decode_float(obj["ref_price"]),
+        notional=decode_float(obj["notional"]),
+    )
+
+
+def _plan(obj: Mapping[str, Any]) -> OrderPlan:
+    return OrderPlan(
+        as_of=date.fromisoformat(obj["as_of"]),
+        orders=tuple(_order(item) for item in obj["orders"]),
+        skipped=dict(obj["skipped"]),
+        residual_weight=_floats(obj["residual_weight"]),
+        blocked=obj["blocked"],
+    )
+
+
+def _leg(obj: Mapping[str, Any]) -> G100Leg:
+    request = obj["request"]
+    return G100Leg(
+        request=OrderRequest(
+            order=_order(request["order"]), client_order_id=request["client_order_id"]
+        ),
+        status=decode_optional(obj["status"], SubmitStatus),
+        broker_order_id=obj["broker_order_id"],
+        reason=obj["reason"],
+    )
+
+
+def _violation(obj: Mapping[str, Any]) -> Violation:
+    return Violation(
+        check=obj["check"],
+        observed=decode_float(obj["observed"]),
+        limit=decode_float(obj["limit"]),
+        detail=obj["detail"],
+    )
+
+
+def _tracking(obj: Mapping[str, Any]) -> G100Tracking | TrackingExcluded:
+    if "reason" in obj:
+        return TrackingExcluded(
+            reason=obj["reason"],
+            inception_as_of=decode_optional(obj["inception_as_of"], date.fromisoformat),
+            inception_equity=decode_optional(obj["inception_equity"], decode_float),
+        )
+    return G100Tracking(
+        inception_as_of=date.fromisoformat(obj["inception_as_of"]),
+        inception_equity=decode_float(obj["inception_equity"]),
+        sim_nav=decode_float(obj["sim_nav"]),
+        paper_nav=decode_float(obj["paper_nav"]),
+        tracking_diff=decode_float(obj["tracking_diff"]),
+        tracking_error=decode_optional(obj["tracking_error"], decode_float),
+        weight_drift=_floats(obj["weight_drift"]),
+        residual_cash_weight=decode_float(obj["residual_cash_weight"]),
+        slippage=_floats(obj["slippage"]),
+        mean_slippage=decode_optional(obj["mean_slippage"], decode_float),
+    )

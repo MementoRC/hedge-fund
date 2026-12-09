@@ -9,6 +9,12 @@ approval; 11 the window re-check; 12 submission; 13 the report. Steps 1-5 make n
 Whatever happens, one G100Report is saved while the lock is held: a G100RefusedError with its
 own status, any other ``Exception`` as ERROR, a ``KeyboardInterrupt`` as INTERRUPTED, naming
 the failed stage; the original exception is then re-raised. Paper trading only.
+
+Intent file: just before the first order is sent (step 12), an INTERRUPTED report naming every
+prepared client order id is written as ``runs/<as_of>_<start>.intent.json``. If the process is
+killed outright (no ``except`` runs), that file is the only record, and it counts as the month
+used. If it cannot be written nothing is sent. Once the run's own report is saved the intent is
+discarded (best effort; a stale one is ignored on load because the final report exists).
 """
 
 from __future__ import annotations
@@ -16,7 +22,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 
 import pandas as pd
@@ -147,6 +153,7 @@ class _Run:
     violations: tuple[Violation, ...] = ()
     approval: Approval = Approval.NOT_ASKED
     tracking: G100Tracking | TrackingExcluded | None = None
+    intent: G100Report | None = None  # saved before the first order is sent
     settled: tuple[tuple[Fill, float], ...] = ()  # this run's settled fills, with ref price
 
     def report(
@@ -192,14 +199,27 @@ def run_g100_cycle(deps: G100Deps, options: G100Options) -> G100Report:
         try:
             status = _steps(deps, run, options, held)
         except BaseException as error:
-            _save_failed(deps, run, error)
+            if _save_failed(deps, run, error):
+                _discard_intent(deps, run)
             raise
         report = run.report(status, None, deps.now())
         try:
             deps.reports.save(report)
         except Exception as save_error:
             raise G100ReportSaveError(report) from save_error
+        _discard_intent(deps, run)
     return report
+
+
+def _discard_intent(deps: G100Deps, run: _Run) -> None:
+    """Best effort: the final report is saved, so the intent is redundant. A failed unlink
+    leaves a stale intent that ``load_all`` drops because the final report exists."""
+    if run.intent is None:
+        return
+    try:
+        deps.reports.discard_intent(run.intent)
+    except OSError:
+        return
 
 
 def _steps(deps: G100Deps, run: _Run, options: G100Options, held: ExitStack) -> G100Status:
@@ -219,7 +239,8 @@ def _steps(deps: G100Deps, run: _Run, options: G100Options, held: ExitStack) -> 
     return _approve_and_submit(deps, run, broker, plan, equity)
 
 
-def _save_failed(deps: G100Deps, run: _Run, error: BaseException) -> None:
+def _save_failed(deps: G100Deps, run: _Run, error: BaseException) -> bool:
+    """Save the failure report; False (and a note on ``error``) when that failed too."""
     if isinstance(error, G100RefusedError):
         status = error.status
     elif isinstance(error, Exception):
@@ -232,6 +253,8 @@ def _save_failed(deps: G100Deps, run: _Run, error: BaseException) -> None:
         error.add_note(
             f"the G100 report could not be saved: {type(save_error).__name__}: {save_error}"
         )
+        return False
+    return True
 
 
 def _preflight(deps: G100Deps, run: _Run, options: G100Options) -> Broker:
@@ -379,25 +402,40 @@ def _approve_and_submit(
             "nothing was submitted",
             G100Status.WINDOW_CLOSED,
         )
-    _execute(run, broker, plan)
+    _execute(deps, run, broker, plan)
     return G100Status.SUBMITTED
 
 
-def _execute(run: _Run, broker: Broker, plan: OrderPlan) -> None:
-    """Step 12: ``execute_plan``; if anything escapes it, every prepared id is recorded as
-    sent-unacknowledged (``planned_ids``, ``interrupted``) for settle to reconcile."""
+def _execute(deps: G100Deps, run: _Run, broker: Broker, plan: OrderPlan) -> None:
+    """Step 12: the intent file, then ``execute_plan``.
+
+    The intent (INTERRUPTED, every prepared id as sent-unacknowledged) is saved before the first
+    order goes out, so a hard kill mid-submission still leaves a report for settle to reconcile;
+    if it cannot be saved nothing is sent. If anything escapes ``execute_plan`` the same ids are
+    recorded in the run's own report (``planned_ids``, ``interrupted``).
+    """
     run.stage = "execution"
     prepared = prepare_submission(plan)
     requests = (*prepared.reducing, *prepared.opening)
-    run.legs = tuple(
+    ids = tuple(request.client_order_id for request in requests)
+    legs = tuple(
         G100Leg(request=request, status=None, broker_order_id=None, reason=None)
         for request in requests
     )
+    intent = replace(
+        run.report(G100Status.INTERRUPTED, None, deps.now()),
+        orders=legs,
+        planned_client_order_ids=ids,
+        execution_interrupted=True,
+    )
+    deps.reports.save_intent(intent)
+    run.intent = intent
+    run.legs = legs
     try:
         execution = execute_plan(plan, broker)
     except BaseException:
         run.interrupted = True
-        run.planned_ids = tuple(request.client_order_id for request in requests)
+        run.planned_ids = ids
         raise
     run.legs = tuple(
         G100Leg(

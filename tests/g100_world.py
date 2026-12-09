@@ -43,6 +43,10 @@ def world_bars() -> EtfBars:
     return synthetic_bars(date(2024, 12, 2), date(2025, 6, 30))
 
 
+class HardKill(BaseException):  # noqa: N818  # a SIGKILL stand-in: ``except Exception`` misses it
+    """The process dies here: nothing after it runs (see ``WorldReports``)."""
+
+
 class FakeResponse:
     def __init__(self, status_code: int, payload: Any = None) -> None:
         self.status_code = status_code
@@ -68,6 +72,8 @@ class FakeAlpaca:
     lookup_bodies: dict[str, Any] = field(default_factory=dict)
     reject_sides: set[str] = field(default_factory=set)
     post_error: BaseException | None = None
+    kill_after_posts: int | None = None
+    killed: bool = False
     calls: list[str] = field(default_factory=list)
     posted: list[str] = field(default_factory=list)
     looked_up: list[str] = field(default_factory=list)
@@ -109,6 +115,9 @@ class FakeAlpaca:
             "filled_avg_price": None,
             "asset_class": "us_equity",
         }
+        if self.kill_after_posts is not None and len(self.posted) >= self.kill_after_posts:
+            self.killed = True
+            raise HardKill
         return FakeResponse(200, self.orders[client_order_id])
 
     def fill(self, client_order_id: str, price: float, at: datetime) -> None:
@@ -144,13 +153,47 @@ def _position(ticker: str, shares: int) -> dict[str, Any]:
 
 
 class BrokenReportStore:
-    """G100ReportStore whose ``save`` always fails; ``load_all`` returns nothing."""
+    """G100ReportStore whose writes always fail; ``load_all`` returns nothing."""
 
     def save(self, report: G100Report) -> None:
         raise OSError("disk full")
 
+    def save_intent(self, report: G100Report) -> None:
+        raise OSError("disk full")
+
+    def discard_intent(self, report: G100Report) -> None:
+        raise OSError("disk full")
+
     def load_all(self) -> tuple[G100Report, ...]:
         return ()
+
+
+class WorldReports:
+    """The real JSON store, with two faults: after a ``HardKill`` every ``save`` is another
+    ``HardKill`` (the dead process writes nothing), and ``intent_error`` / ``discard_error``
+    fail the intent calls."""
+
+    def __init__(self, inner: JsonG100ReportStore, world: G100World) -> None:
+        self._inner = inner
+        self._world = world
+
+    def save(self, report: G100Report) -> None:
+        if self._world.alpaca.killed:
+            raise HardKill
+        self._inner.save(report)
+
+    def save_intent(self, report: G100Report) -> None:
+        if self._world.intent_error is not None:
+            raise self._world.intent_error
+        self._inner.save_intent(report)
+
+    def discard_intent(self, report: G100Report) -> None:
+        if self._world.discard_error is not None:
+            raise self._world.discard_error
+        self._inner.discard_intent(report)
+
+    def load_all(self) -> tuple[G100Report, ...]:
+        return self._inner.load_all()
 
 
 @dataclass
@@ -171,6 +214,8 @@ class G100World:
     keys: G100Keys = KEYS
     fresh_error: Exception | None = None
     cached_error: Exception | None = None
+    intent_error: Exception | None = None
+    discard_error: Exception | None = None
     brokers: list[tuple[str, str]] = field(default_factory=list)
     fresh_days: list[date] = field(default_factory=list)
     cached_days: list[date] = field(default_factory=list)
@@ -185,7 +230,7 @@ class G100World:
             gate=self.gate,
             is_interactive=lambda: self.interactive,
             lock=FileCycleLock(self.root),
-            reports=JsonG100ReportStore(self.root),
+            reports=WorldReports(JsonG100ReportStore(self.root), self),
             fills=JsonFillStore(self.root),
             snapshots=JsonSnapshotStore(self.root),
         )

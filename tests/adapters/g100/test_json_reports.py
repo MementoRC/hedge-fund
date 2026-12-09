@@ -377,6 +377,67 @@ def test_a_report_that_would_not_decode_is_refused_at_save(tmp_path: Path) -> No
     assert not (tmp_path / "runs").exists()
 
 
+def _intent() -> G100Report:
+    return report(status=G100Status.INTERRUPTED, execution_interrupted=True)
+
+
+def test_an_intent_is_filed_beside_the_report_name_and_round_trips(tmp_path: Path) -> None:
+    store = JsonG100ReportStore(tmp_path)
+
+    store.save_intent(_intent())
+
+    assert [path.name for path in (tmp_path / "runs").iterdir()] == [
+        "2025-03-31_20250331T233000Z.intent.json"
+    ]
+    assert store.load_all() == (_intent(),)
+
+
+def test_an_intent_with_its_final_report_yields_only_the_final_report(tmp_path: Path) -> None:
+    store = JsonG100ReportStore(tmp_path)
+    store.save_intent(_intent())
+    store.save(report())
+
+    assert store.load_all() == (report(),)
+
+
+def test_discarding_an_intent_removes_it_and_is_idempotent(tmp_path: Path) -> None:
+    store = JsonG100ReportStore(tmp_path)
+    store.save_intent(_intent())
+
+    store.discard_intent(_intent())
+    store.discard_intent(_intent())
+
+    assert list((tmp_path / "runs").iterdir()) == []
+
+
+def test_discarding_an_intent_without_a_runs_directory_is_fine(tmp_path: Path) -> None:
+    JsonG100ReportStore(tmp_path).discard_intent(_intent())
+
+
+def test_a_malformed_intent_raises_naming_the_file(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    (runs / "2025-03-31_20250331T233000Z.intent.json").write_text("{}", encoding="utf-8")
+
+    with pytest.raises(ValueError, match=r"\.intent\.json: unreadable G100 report"):
+        JsonG100ReportStore(tmp_path).load_all()
+
+
+def test_an_intent_that_would_not_decode_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="would not decode"):
+        JsonG100ReportStore(tmp_path).save_intent(report(started_at=datetime(2025, 3, 31, 23, 30)))
+
+    assert not (tmp_path / "runs").exists()
+
+
+def test_an_intent_is_write_once(tmp_path: Path) -> None:
+    store = JsonG100ReportStore(tmp_path)
+    store.save_intent(_intent())
+
+    with pytest.raises(FileExistsError, match="intent"):
+        store.save_intent(_intent())
+
+
 def test_a_missing_runs_directory_loads_nothing(tmp_path: Path) -> None:
     assert JsonG100ReportStore(tmp_path).load_all() == ()
 

@@ -3,6 +3,9 @@
 ``<start>`` is ``started_at`` in UTC as ``YYYYMMDDTHHMMSSZ``; a run refused before its as_of
 was resolved is filed under ``unresolved``. The body is ``jsonable(report)``; the decoder is
 its inverse. An unreadable report fails the load (fail closed: it may hold a sent order).
+
+``<as_of>_<start>.intent.json`` is the INTERRUPTED report written before any order is sent;
+it is dropped on load once ``<as_of>_<start>.json`` exists.
 """
 
 from __future__ import annotations
@@ -36,6 +39,7 @@ from hedge_fund.domain.risk import Violation
 
 G100_RUNS_DIR = "runs"
 UNRESOLVED = "unresolved"
+INTENT_SUFFIX = ".intent.json"
 
 
 class JsonG100ReportStore:
@@ -46,9 +50,22 @@ class JsonG100ReportStore:
 
     def save(self, report: G100Report) -> None:
         """Write atomically; FileExistsError, writing nothing, if the name is taken."""
+        self._write(self._path(report, ".json"), report, "a G100 report for a run")
+
+    def save_intent(self, report: G100Report) -> None:
+        """Write ``<stem>.intent.json`` atomically (same checks as ``save``)."""
+        self._write(self._path(report, INTENT_SUFFIX), report, "a G100 intent for a run")
+
+    def discard_intent(self, report: G100Report) -> None:
+        """Remove the intent; a missing file is fine."""
+        self._path(report, INTENT_SUFFIX).unlink(missing_ok=True)
+
+    def _path(self, report: G100Report, suffix: str) -> Path:
         stamp = report.started_at.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
         day = UNRESOLVED if report.as_of is None else report.as_of.isoformat()
-        path = self._dir / f"{day}_{stamp}.json"
+        return self._dir / f"{day}_{stamp}{suffix}"
+
+    def _write(self, path: Path, report: G100Report, what: str) -> None:
         encoded = jsonable(report)
         try:
             decode_g100_report(json.loads(json.dumps(encoded, allow_nan=False)))
@@ -60,14 +77,20 @@ class JsonG100ReportStore:
         try:
             atomic_create(path, lambda tmp: tmp.write_text(body, encoding="utf-8"))
         except FileExistsError as exc:
-            raise FileExistsError(
-                f"{path}: a G100 report for a run started in this second exists"
-            ) from exc
+            raise FileExistsError(f"{path}: {what} started in this second exists") from exc
 
     def load_all(self) -> tuple[G100Report, ...]:
-        """Every ``runs/*.json`` by ``started_at``; ValueError naming a file that does not decode."""
+        """Every ``runs/*.json`` by ``started_at``; ValueError naming a file that does not decode.
+
+        An intent whose final report exists (a failed discard left it) is dropped unread.
+        """
         reports: list[G100Report] = []
         for path in sorted(self._dir.glob("*.json")):
+            if (
+                path.name.endswith(INTENT_SUFFIX)
+                and path.with_name(path.name.removesuffix(INTENT_SUFFIX) + ".json").exists()
+            ):
+                continue
             try:
                 reports.append(decode_g100_report(json.loads(path.read_text(encoding="utf-8"))))
             except (KeyError, TypeError, ValueError, AttributeError, OverflowError, OSError) as exc:

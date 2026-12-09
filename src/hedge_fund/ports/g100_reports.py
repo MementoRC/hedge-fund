@@ -13,5 +13,15 @@ class G100ReportStore(Protocol):
     def save(self, report: G100Report) -> None:
         """Persist ``report``; never overwrites a stored one (FileExistsError)."""
 
+    def save_intent(self, report: G100Report) -> None:
+        """Persist ``report`` as an intent, written before any order is sent.
+
+        Same name stem as ``save`` would use; FileExistsError if one exists.
+        """
+
+    def discard_intent(self, report: G100Report) -> None:
+        """Remove ``report``'s intent; a missing one is fine."""
+
     def load_all(self) -> tuple[G100Report, ...]:
-        """Every stored report by ``started_at``; ValueError naming an unreadable one."""
+        """Every stored report by ``started_at``, an intent only when its final report is
+        absent; ValueError naming an unreadable one."""

@@ -12,9 +12,11 @@ import pytest
 
 from hedge_fund.adapters.account import JsonSnapshotStore
 from hedge_fund.adapters.account.file_lock import FileCycleLock
+from hedge_fund.adapters.g100 import JsonG100ReportStore
 from hedge_fund.domain.execution import SubmitStatus
 from hedge_fund.domain.g100 import G100_TICKERS, Approval, G100Status
 from hedge_fund.domain.orders import OrderAction
+from hedge_fund.engine.ledger.g100_submitted import counts_as_submitted, g100_submitted_orders
 from hedge_fund.ports.data import DataProviderError
 from hedge_fund.ports.etf_prices import EtfBars
 from hedge_fund.ports.lock import CycleLockedError
@@ -39,6 +41,7 @@ from tests.g100_world import (
     STOCK_KEY_ID,
     BrokenReportStore,
     G100World,
+    HardKill,
 )
 
 
@@ -551,6 +554,106 @@ def test_the_one_share_boundary_is_1pp_of_equity(
         assert caught.value.status is G100Status.PRICE_TOO_HIGH_FOR_FLOOR
     else:
         assert world.run().status is G100Status.SUBMITTED
+
+
+# --- the intent file: a report written before the first order is sent ----------------------
+
+
+def _intents(world: G100World) -> list[Path]:
+    return sorted((world.root / "runs").glob("*.intent.json"))
+
+
+def test_a_hard_kill_after_the_first_post_leaves_one_intent_with_every_planned_id(
+    world: G100World,
+) -> None:
+    world.alpaca.kill_after_posts = 1
+
+    with pytest.raises(HardKill):
+        world.run()
+
+    assert len(world.alpaca.posted) == 1
+    assert len(_intents(world)) == 1
+    [intent] = world.reports()
+    assert (intent.status, intent.execution_interrupted) == (G100Status.INTERRUPTED, True)
+    assert intent.planned_orders is not None
+    assert len(intent.planned_client_order_ids) == 4
+    assert intent.planned_client_order_ids == tuple(
+        leg.request.client_order_id for leg in intent.orders
+    )
+    assert world.alpaca.posted[0] in intent.planned_client_order_ids
+
+
+def test_a_hard_killed_run_still_uses_up_its_month(world: G100World) -> None:
+    # Task 10's already-submitted check is not in yet: assert the rule it will read.
+    world.alpaca.kill_after_posts = 1
+    with pytest.raises(HardKill):
+        world.run()
+
+    reports = JsonG100ReportStore(world.root).load_all()
+
+    assert [(r.as_of, counts_as_submitted(r)) for r in reports] == [(MARCH_31, True)]
+    assert set(g100_submitted_orders(reports)) == set(reports[0].planned_client_order_ids)
+
+
+def test_a_successful_run_leaves_no_intent_file(world: G100World) -> None:
+    world.run()
+
+    assert _intents(world) == []
+    assert len(world.reports()) == 1
+
+
+def test_a_run_that_crashed_with_an_exception_leaves_no_intent_file(world: G100World) -> None:
+    world.alpaca.post_error = RuntimeError("socket died")
+
+    with pytest.raises(RuntimeError):
+        world.run()
+
+    assert _intents(world) == []
+    assert _only(world).status is G100Status.ERROR
+
+
+def test_a_failing_intent_save_sends_nothing(world: G100World) -> None:
+    world.intent_error = OSError("disk full")
+
+    with pytest.raises(OSError, match="disk full"):
+        world.run()
+
+    assert world.alpaca.posted == []
+    report = _only(world)
+    assert (report.status, report.failed_stage) == (G100Status.ERROR, "execution")
+    assert report.orders == ()
+
+
+def test_a_dry_run_writes_no_intent(world: G100World) -> None:
+    world.intent_error = OSError("must not be called")
+    world.discard_error = OSError("must not be called")
+
+    report = world.run(APRIL_MIDDAY, dry_run=True, any_time=True)
+
+    assert report.status is G100Status.DRY_RUN
+    assert _intents(world) == []
+
+
+def test_a_failed_discard_does_not_fail_the_run_and_the_stale_intent_never_shadows(
+    world: G100World,
+) -> None:
+    world.discard_error = OSError("read-only")
+
+    report = world.run()
+
+    assert report.status is G100Status.SUBMITTED
+    assert len(_intents(world)) == 1
+    assert world.reports() == (report,)
+
+
+def test_a_failed_discard_after_a_crash_keeps_the_original_error(world: G100World) -> None:
+    world.discard_error = OSError("read-only")
+    world.alpaca.post_error = RuntimeError("socket died")
+
+    with pytest.raises(RuntimeError, match="socket died"):
+        world.run()
+
+    assert _only(world).status is G100Status.ERROR
 
 
 def test_a_crash_writes_an_error_report(world: G100World) -> None:

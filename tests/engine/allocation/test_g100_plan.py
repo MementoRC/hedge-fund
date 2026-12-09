@@ -58,13 +58,47 @@ def test_a_drifted_book_is_rebalanced_fully_sells_first() -> None:
 
 
 def test_target_shares_are_truncated_toward_zero() -> None:
-    prices = {"SPY": 300.0, "TLT": 100.0, "GLD": 100.0, "SHY": 100.0}
+    prices = {"SPY": 270.0, "TLT": 100.0, "GLD": 100.0, "SHY": 100.0}
 
     plan = plan_rebalance(TARGETS, (), prices, 100_000.0, as_of=AS_OF)
 
     spy = next(order for order in plan.orders if order.ticker == "SPY")
-    assert spy.shares == math.floor(25_000.0 / 300.0) == 83
-    assert plan.residual_weight["SPY"] == pytest.approx(-0.001)
+    assert spy.shares == math.floor(25_000.0 / 270.0) == 92  # 92.59: rounding would give 93
+    assert plan.residual_weight["SPY"] == pytest.approx(-0.0016)
+
+
+def test_an_order_worth_exactly_the_dollar_minimum_is_kept() -> None:
+    prices = dict.fromkeys(TARGETS, 100.0)
+    holdings = (Holding("GLD", 250), Holding("SHY", 250), Holding("SPY", 249), Holding("TLT", 250))
+
+    plan = plan_rebalance(TARGETS, holdings, prices, 100_000.0, as_of=AS_OF)
+
+    assert plan.orders == (Order("SPY", BUY, 1, 100.0, 100.0),)
+    assert "SPY" not in plan.skipped
+
+
+def test_a_sell_below_the_dollar_minimum_is_skipped() -> None:
+    prices = {"SPY": 60.0, "TLT": 100.0, "GLD": 100.0, "SHY": 100.0}
+    holdings = (Holding("GLD", 250), Holding("SHY", 250), Holding("SPY", 417), Holding("TLT", 250))
+
+    plan = plan_rebalance(TARGETS, holdings, prices, 100_000.0, as_of=AS_OF)
+
+    assert plan.orders == ()  # SPY needs to sell 1 share = $60 < MIN_ORDER_USD
+    assert plan.skipped["SPY"] == SKIPPED_MIN_ORDER
+
+
+def test_a_mixed_plan_has_orders_and_skips_together() -> None:
+    prices = {"SPY": 100.0, "TLT": 100.0, "GLD": 40.0, "SHY": 100.0}
+    holdings = (Holding("GLD", 623), Holding("SHY", 250), Holding("SPY", 240), Holding("TLT", 250))
+
+    plan = plan_rebalance(TARGETS, holdings, prices, 100_000.0, as_of=AS_OF)
+
+    assert plan.orders == (Order("SPY", BUY, 10, 100.0, 1_000.0),)
+    assert plan.skipped == {
+        "GLD": SKIPPED_MIN_ORDER,
+        "SHY": SKIPPED_ROUNDS_TO_ZERO,
+        "TLT": SKIPPED_ROUNDS_TO_ZERO,
+    }
 
 
 def test_an_order_below_the_dollar_minimum_is_skipped() -> None:
@@ -100,6 +134,8 @@ def test_holdings_outside_the_targets_are_left_to_the_guards() -> None:
     plan = plan_rebalance(TARGETS, (Holding("QQQ", 5),), prices, 100_000.0, as_of=AS_OF)
 
     assert {order.ticker for order in plan.orders} == set(TARGETS)
+    assert "QQQ" not in plan.skipped
+    assert "QQQ" not in plan.residual_weight
 
 
 def test_a_non_positive_equity_raises() -> None:

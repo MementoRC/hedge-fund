@@ -20,7 +20,7 @@ discarded (best effort; a stale one is ignored on load because the final report 
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
@@ -57,6 +57,7 @@ from hedge_fund.engine.allocation.g100_window import (
     month_last_day,
 )
 from hedge_fund.engine.execution import MARKET_TZ, prepare_submission
+from hedge_fund.engine.ledger.g100_submitted import counts_as_submitted
 from hedge_fund.ports.account import SnapshotStore
 from hedge_fund.ports.approval import ApprovalGate
 from hedge_fund.ports.broker import Broker
@@ -228,6 +229,9 @@ def _steps(deps: G100Deps, run: _Run, options: G100Options, held: ExitStack) -> 
     held.enter_context(deps.lock.hold())
     _check_window(run, options)
     as_of = _resolve_as_of(deps, run, options)
+    run.stage = "already_submitted"
+    reports = deps.reports.load_all()
+    _check_not_submitted(reports, as_of)
     equity = _read_account(deps, run, broker, as_of)
     plan = _plan(run, as_of, equity)
     if run.violations:
@@ -345,6 +349,17 @@ def _closes_on(closes: pd.DataFrame, as_of: date) -> dict[str, float]:
     if bad:
         raise G100RefusedError(f"as_of {as_of} has no usable close for {', '.join(bad)}")
     return prices
+
+
+def _check_not_submitted(reports: Sequence[G100Report], as_of: date) -> None:
+    """Step 5: refuse an as_of a non-dry-run report already used (``counts_as_submitted``)."""
+    used = [report for report in reports if report.as_of == as_of and counts_as_submitted(report)]
+    if used:
+        first = used[0]
+        raise G100RefusedError(
+            f"as_of {as_of} is already submitted ({first.status.value} run started "
+            f"{first.started_at.isoformat()}); the next settle reconciles it"
+        )
 
 
 def _read_account(deps: G100Deps, run: _Run, broker: Broker, as_of: date) -> float:

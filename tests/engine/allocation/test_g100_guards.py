@@ -106,6 +106,35 @@ def test_violations_are_sorted_and_nothing_is_repaired() -> None:
     assert plan.orders == (_order("QQQ", BUY, 10),)
 
 
+def test_a_weight_exactly_2pp_off_target_passes() -> None:
+    assert "weight:SPY" not in _checks(_plan(_order("SPY", BUY, 270)))  # 27% vs 25%
+
+
+def test_a_weight_2_1pp_off_target_is_a_violation() -> None:
+    assert "weight:SPY" in _checks(_plan(_order("SPY", BUY, 271)))  # 27.1% vs 25%
+
+
+def test_an_order_of_exactly_30_percent_of_equity_passes() -> None:
+    assert "order_size:SPY" not in _checks(_plan(_order("SPY", BUY, 300)))
+
+
+def test_an_order_of_30_5_percent_of_equity_is_a_violation() -> None:
+    assert "order_size:SPY" in _checks(_plan(_order("SPY", BUY, 305)))
+
+
+def test_buys_exactly_equal_to_cash_pass() -> None:
+    plan = _plan(*(_order(ticker, BUY, 250) for ticker in sorted(TARGETS)))  # 100% of equity
+
+    assert check(plan, (), PRICES, EQUITY) == []
+
+
+def test_sells_can_fund_buys_that_exceed_starting_cash() -> None:
+    holdings = (Holding("GLD", 250), Holding("SHY", 250), Holding("SPY", 500))  # no cash
+    plan = _plan(_order("SPY", SELL, 250), _order("TLT", BUY, 250))
+
+    assert check(plan, holdings, PRICES, EQUITY) == []
+
+
 def test_a_non_positive_equity_raises() -> None:
     with pytest.raises(ValueError, match="equity must be positive"):
         check(_plan(), (), PRICES, 0.0)

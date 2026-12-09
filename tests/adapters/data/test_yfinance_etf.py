@@ -87,3 +87,39 @@ def test_flat_columns_are_an_error():
 def test_a_missing_field_is_an_error():
     with pytest.raises(DataProviderError, match="lack Open"):
         _bars(FakeDownload(_raw().drop(columns="Open", level=0)))
+
+
+def test_auto_adjust_false_is_passed_to_the_download_and_reads_open_and_close() -> None:
+    fake = FakeDownload(_raw())
+    source = YFinanceEtfBars(download=fake, clock=lambda: date(2024, 6, 12), auto_adjust=False)
+
+    bars = source.bars(["SPY"], date(2024, 6, 6), date(2024, 6, 12))
+
+    _, kwargs = fake.calls[0]
+    assert kwargs["auto_adjust"] is False
+    assert kwargs["actions"] is False
+    assert bars.closes.loc["2024-06-07", "SPY"] == 502.0
+    assert bars.opens.loc["2024-06-11", "SPY"] == 502.0
+
+
+def test_the_default_stays_adjusted() -> None:
+    fake = FakeDownload(_raw())
+
+    YFinanceEtfBars(download=fake, clock=lambda: date(2024, 6, 12)).bars(
+        ["SPY"], date(2024, 6, 6), date(2024, 6, 12)
+    )
+
+    assert fake.calls[0][1]["auto_adjust"] is True
+
+
+def test_a_clock_of_as_of_plus_one_day_keeps_the_as_of_bar() -> None:
+    as_of = date(2024, 6, 12)
+
+    def last_bar(today: date) -> date:
+        source = YFinanceEtfBars(
+            download=FakeDownload(_raw()), clock=lambda: today, auto_adjust=False
+        )
+        return source.bars(["SPY"], date(2024, 6, 6), as_of).closes.index[-1].date()
+
+    assert last_bar(as_of + timedelta(days=1)) == as_of
+    assert last_bar(as_of) == date(2024, 6, 11)  # a clock of as_of would drop the as_of bar

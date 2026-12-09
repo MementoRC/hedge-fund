@@ -1,4 +1,4 @@
-"""EtfBarsProvider backed by yf.download with ``auto_adjust=True``."""
+"""EtfBarsProvider backed by yf.download; ``auto_adjust`` (default True) picks adjusted or raw bars."""
 
 from __future__ import annotations
 
@@ -15,18 +15,26 @@ from hedge_fund.ports.etf_prices import EtfBars
 
 
 class YFinanceEtfBars:
-    """Adjusted daily opens and closes from Yahoo Finance.
+    """Daily opens and closes from Yahoo Finance.
 
-    ``download`` is yf.download, injectable so tests never touch the network. Bars dated on or
-    after the clock's today (New York's date by default) are dropped, so an unfinished session
-    never enters the cache. Missing prices stay NaN.
+    ``auto_adjust=True`` (the default) gives dividend- and split-adjusted bars. With False the
+    "Open" and "Close" columns are split-adjusted but not dividend-adjusted ("Adj Close" is
+    ignored): what an account that simulates no dividends earns. ``download`` is yf.download,
+    injectable so tests never touch the network. Bars dated on or after the clock's today (New
+    York's date by default) are dropped, so an unfinished session never enters the cache.
+    Missing prices stay NaN.
     """
 
     def __init__(
-        self, download: Download = yf.download, clock: Callable[[], date] = market_today
+        self,
+        download: Download = yf.download,
+        clock: Callable[[], date] = market_today,
+        *,
+        auto_adjust: bool = True,
     ) -> None:
         self._download = download
         self._clock = clock
+        self._auto_adjust = auto_adjust
 
     def bars(self, tickers: Sequence[str], start: date, end: date) -> EtfBars:
         requested = list(tickers)
@@ -35,7 +43,7 @@ class YFinanceEtfBars:
                 requested,
                 start=start,
                 end=end + timedelta(days=1),
-                auto_adjust=True,
+                auto_adjust=self._auto_adjust,
                 actions=False,
                 progress=False,
                 multi_level_index=True,

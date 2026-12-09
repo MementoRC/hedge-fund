@@ -1,4 +1,4 @@
-"""EtfBarsProvider port: adjusted daily opens and closes of a few ETFs."""
+"""EtfBarsProvider port: daily opens and closes of a few ETFs."""
 
 from __future__ import annotations
 
@@ -17,10 +17,10 @@ class EtfBars(NamedTuple):
 
 
 class EtfBarsProvider(Protocol):
-    """Source of daily bars for the static-mix research. Implementations live in adapters/data/."""
+    """Source of daily ETF bars (static-mix research, the G100 book). Implementations live in adapters/data/."""
 
     def bars(self, tickers: Sequence[str], start: date, end: date) -> EtfBars:
-        """Dividend- and split-adjusted (``auto_adjust``) opens and closes for start..end inclusive.
+        """Opens and closes for start..end inclusive; dividend adjustment depends on the adapter.
 
         Both frames share a tz-naive, sorted, unique DatetimeIndex (the union of the tickers'
         trading days) and have one column per requested ticker, in request order. A missing

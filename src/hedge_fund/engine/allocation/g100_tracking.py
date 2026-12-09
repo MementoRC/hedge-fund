@@ -81,7 +81,7 @@ def tracking_error(pairs: Sequence[NavPair]) -> float | None:
     if len(pairs) < MIN_TRACKED_POINTS:
         return None
     changes = [
-        math.log(later.paper / later.sim) - math.log(earlier.paper / earlier.sim)
+        _log_ratio(later) - _log_ratio(earlier)
         for earlier, later in pairwise(sorted(pairs))
         if _month(later.as_of) - _month(earlier.as_of) == 1
     ]
@@ -137,6 +137,8 @@ def track(
     if as_of not in sim:
         raise ValueError(f"the simulated G100 has no point on {as_of}")
     sim_nav = sim[as_of] * inception_equity
+    _require_positive(equity, "paper equity")
+    _require_positive(sim_nav, "simulated NAV")
     pairs = [
         NavPair(day, nav, sim[day] * inception_equity)
         for day, nav in sorted(paper.items())
@@ -155,6 +157,17 @@ def track(
         slippage=dict(slippages),
         mean_slippage=sum(values) / len(values) if values else None,
     )
+
+
+def _require_positive(value: float, what: str) -> None:
+    if not (math.isfinite(value) and value > 0):
+        raise ValueError(f"{what} must be positive and finite, got {value}")
+
+
+def _log_ratio(pair: NavPair) -> float:
+    _require_positive(pair.paper, f"paper NAV on {pair.as_of}")
+    _require_positive(pair.sim, f"simulated NAV on {pair.as_of}")
+    return math.log(pair.paper / pair.sim)
 
 
 def _month(day: date) -> int:

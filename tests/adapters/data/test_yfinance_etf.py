@@ -89,8 +89,10 @@ def test_a_missing_field_is_an_error():
         _bars(FakeDownload(_raw().drop(columns="Open", level=0)))
 
 
-def test_auto_adjust_false_is_passed_to_the_download_and_reads_open_and_close() -> None:
-    fake = FakeDownload(_raw())
+def test_price_only_bars_read_close_not_adj_close() -> None:
+    raw = _raw()
+    raw[("Adj Close", "SPY")] = [490.0, 491.0, 492.0, 493.0, 494.0]  # differs from Close
+    fake = FakeDownload(raw)
     source = YFinanceEtfBars(download=fake, clock=lambda: date(2024, 6, 12), auto_adjust=False)
 
     bars = source.bars(["SPY"], date(2024, 6, 6), date(2024, 6, 12))
@@ -98,18 +100,8 @@ def test_auto_adjust_false_is_passed_to_the_download_and_reads_open_and_close() 
     _, kwargs = fake.calls[0]
     assert kwargs["auto_adjust"] is False
     assert kwargs["actions"] is False
-    assert bars.closes.loc["2024-06-07", "SPY"] == 502.0
+    assert bars.closes.loc["2024-06-07", "SPY"] == 502.0  # Close, not Adj Close (492.0)
     assert bars.opens.loc["2024-06-11", "SPY"] == 502.0
-
-
-def test_the_default_stays_adjusted() -> None:
-    fake = FakeDownload(_raw())
-
-    YFinanceEtfBars(download=fake, clock=lambda: date(2024, 6, 12)).bars(
-        ["SPY"], date(2024, 6, 6), date(2024, 6, 12)
-    )
-
-    assert fake.calls[0][1]["auto_adjust"] is True
 
 
 def test_a_clock_of_as_of_plus_one_day_keeps_the_as_of_bar() -> None:

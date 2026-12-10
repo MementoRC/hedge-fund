@@ -29,6 +29,8 @@ import pandas as pd
 
 from hedge_fund.domain.account import AccountSnapshot
 from hedge_fund.domain.g100 import (
+    EXCLUDED_INCEPTION,
+    EXCLUDED_LATE,
     G100_KEY_ID_ENV,
     G100_SECRET_KEY_ENV,
     G100_TICKERS,
@@ -47,8 +49,16 @@ from hedge_fund.domain.g100 import (
 from hedge_fund.domain.ledger import Fill, FillStatus, OrderState, SubmittedOrder
 from hedge_fund.domain.orders import Holding, OrderPlan
 from hedge_fund.domain.risk import Violation
+from hedge_fund.engine.allocation.backtest import simulate
 from hedge_fund.engine.allocation.g100_guards import check
 from hedge_fund.engine.allocation.g100_plan import plan_rebalance
+from hedge_fund.engine.allocation.g100_tracking import (
+    G100_PAPER,
+    inception,
+    nav_points,
+    slippage,
+    track,
+)
 from hedge_fund.engine.allocation.g100_window import (
     closed_month_end,
     delay_weekdays,
@@ -63,6 +73,7 @@ from hedge_fund.engine.ledger.validate import to_fill
 from hedge_fund.ports.account import SnapshotStore
 from hedge_fund.ports.approval import ApprovalGate
 from hedge_fund.ports.broker import Broker, OrderDataError
+from hedge_fund.ports.data import DataProviderError
 from hedge_fund.ports.etf_prices import EtfBarsProvider
 from hedge_fund.ports.g100_reports import G100ReportStore
 from hedge_fund.ports.ledger import FillStore
@@ -77,6 +88,7 @@ PAST_DEADLINE = (
     "order still pending past the nominal deadline (a market holiday can cause this); "
     "inspect it in Alpaca before rerunning"
 )
+TRACKING_UNAVAILABLE = "tracking unavailable"
 
 _OPEN_STATES = frozenset({OrderState.PENDING, OrderState.UNRECOGNISED})
 
@@ -243,6 +255,7 @@ def _steps(deps: G100Deps, run: _Run, options: G100Options, held: ExitStack) -> 
     _check_not_submitted(reports, as_of)
     _settle(deps, run, broker, reports)
     equity = _read_account(deps, run, broker, as_of)
+    run.tracking = _track(deps, run, reports, as_of, equity)
     plan = _plan(run, as_of, equity)
     if run.violations:
         return G100Status.VETOED
@@ -486,6 +499,46 @@ def _read_account(deps: G100Deps, run: _Run, broker: Broker, as_of: date) -> flo
             G100Status.PRICE_TOO_HIGH_FOR_FLOOR,
         )
     return equity
+
+
+def _track(
+    deps: G100Deps, run: _Run, reports: Sequence[G100Report], as_of: date, equity: float
+) -> G100Tracking | TrackingExcluded:
+    """Step 7, monitoring only: the paper NAV against a simulated G100 since inception.
+
+    A ``tracking_excluded`` run, and a run with no earlier inception (the inception cycle
+    itself), are ``tracking: excluded``; the latter records its own as_of and equity. The
+    simulation reads raw bars from inception to as_of through the book's cache, its clock at
+    as_of + 1 day. Tracking never aborts a run: a bars failure (DataProviderError) or
+    unusable bars (ValueError from ``simulate`` / ``track``) is ``tracking unavailable``.
+    """
+    run.stage = "tracking"
+    if run.tracking_excluded:
+        return TrackingExcluded(EXCLUDED_LATE, None, None)
+    start = inception(reports)
+    if start is None or start[0] >= as_of:
+        return TrackingExcluded(EXCLUDED_INCEPTION, as_of, equity)
+    start_as_of, start_equity = start
+    try:
+        bars = deps.cached_bars(as_of + timedelta(days=1)).bars(G100_TICKERS, start_as_of, as_of)
+        mix = simulate(bars.opens, bars.closes, G100_PAPER, start=start_as_of)
+        return track(
+            inception_as_of=start_as_of,
+            inception_equity=start_equity,
+            as_of=as_of,
+            equity=equity,
+            sim={point.date: point.nav for point in mix.nav},
+            paper={**nav_points(reports), as_of: equity},
+            holdings=run.holdings,
+            prices=run.prices,
+            slippages={
+                fill.client_order_id: slippage(fill, ref_price)
+                for fill, ref_price in run.settled
+                if fill.filled_shares > 0
+            },
+        )
+    except (DataProviderError, ValueError) as exc:
+        return TrackingExcluded(f"{TRACKING_UNAVAILABLE}: {exc}", None, None)
 
 
 def _plan(run: _Run, as_of: date, equity: float) -> OrderPlan:

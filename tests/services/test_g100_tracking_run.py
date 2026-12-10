@@ -1,0 +1,125 @@
+"""Tracking inside a run: inception, exclusion and the full block (spec 4.4, 4.5)."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from hedge_fund.domain.execution import SubmitStatus
+from hedge_fund.domain.g100 import (
+    EXCLUDED_INCEPTION,
+    EXCLUDED_LATE,
+    G100_TICKERS,
+    G100Status,
+    G100Tracking,
+    TrackingExcluded,
+)
+from hedge_fund.engine.allocation.backtest import simulate
+from hedge_fund.engine.allocation.g100_tracking import G100_PAPER, nav_points
+from hedge_fund.ports.data import DataProviderError
+from hedge_fund.services.g100_cycle import TRACKING_UNAVAILABLE
+from tests.cycle_world import Clock
+from tests.g100_world import APRIL_30, APRIL_EVENING, APRIL_FILL, MARCH_31, MARCH_EVENING, G100World
+
+
+@pytest.fixture
+def world(tmp_path: Path) -> G100World:
+    return G100World(root=tmp_path, now=Clock(MARCH_EVENING))
+
+
+def test_the_inception_run_is_excluded_with_its_as_of_and_equity(world: G100World) -> None:
+    report = world.run()
+
+    assert report.tracking == TrackingExcluded(EXCLUDED_INCEPTION, MARCH_31, 100_000.0)
+    assert world.cached_days == []
+
+
+def test_the_second_month_tracks_the_paper_book_against_the_simulation(world: G100World) -> None:
+    march = world.run()
+    opens = world.data.opens.loc[pd.Timestamp("2025-04-01")]
+    spent = 0.0
+    for leg in march.orders:
+        order = leg.request.order
+        world.alpaca.fill(leg.request.client_order_id, float(opens[order.ticker]), APRIL_FILL)
+        world.alpaca.positions[order.ticker] = order.shares
+        spent += order.shares * float(opens[order.ticker])
+    closes = world.data.closes.loc[pd.Timestamp(APRIL_30)]
+    invested = sum(world.alpaca.positions[t] * float(closes[t]) for t in G100_TICKERS)
+    world.alpaca.equity = round(100_000.0 - spent + invested, 2)
+    world.answer(False)
+
+    april = world.run(APRIL_EVENING)
+
+    tracking = april.tracking
+    assert isinstance(tracking, G100Tracking)
+    rows = slice(pd.Timestamp(MARCH_31), pd.Timestamp(APRIL_30))
+    columns = list(G100_TICKERS)
+    sim = simulate(
+        world.data.opens.loc[rows, columns],
+        world.data.closes.loc[rows, columns],
+        G100_PAPER,
+        start=MARCH_31,
+    )
+    expected_sim = sim.nav[-1].nav * 100_000.0
+    assert (tracking.inception_as_of, tracking.inception_equity) == (MARCH_31, 100_000.0)
+    assert tracking.sim_nav == pytest.approx(expected_sim)
+    assert tracking.paper_nav == world.alpaca.equity
+    assert tracking.tracking_diff == pytest.approx(world.alpaca.equity / expected_sim - 1)
+    assert tracking.tracking_error is None  # two tracked points
+    reference = world.data.closes.loc[pd.Timestamp(MARCH_31)]
+    assert tracking.slippage == pytest.approx(
+        {
+            leg.request.client_order_id: float(opens[leg.request.order.ticker])
+            / float(reference[leg.request.order.ticker])
+            - 1
+            for leg in march.orders
+        }
+    )
+    assert tracking.residual_cash_weight == pytest.approx(
+        (world.alpaca.equity - invested) / world.alpaca.equity
+    )
+    assert set(tracking.weight_drift) == set(G100_TICKERS)
+    assert world.cached_days == [APRIL_30 + timedelta(days=1)]  # the raw cache's clock
+
+
+@pytest.mark.parametrize(
+    "error", [DataProviderError("yfinance down"), ValueError("missing or non-positive price")]
+)
+def test_a_tracking_failure_never_aborts_the_run(world: G100World, error: Exception) -> None:
+    march = world.run()
+    world.fill_all(march)
+    world.cached_error = error
+    world.answer(True)
+
+    april = world.run(APRIL_EVENING)
+
+    assert april.tracking == TrackingExcluded(f"{TRACKING_UNAVAILABLE}: {error}", None, None)
+    assert april.status is G100Status.SUBMITTED
+    assert april.planned_orders is not None
+    assert {leg.status for leg in april.orders} == {SubmitStatus.ACCEPTED}
+
+
+def test_a_tracking_excluded_run_is_left_out_and_cannot_set_inception(world: G100World) -> None:
+    excluded = world.run(datetime(2025, 4, 2, 12, 30, tzinfo=UTC))  # 2 weekdays after Mar 31
+    assert excluded.tracking == TrackingExcluded(EXCLUDED_LATE, None, None)
+    world.fill_all(excluded)
+    world.answer(False)
+
+    april = world.run(APRIL_EVENING)
+
+    assert april.tracking == TrackingExcluded(EXCLUDED_INCEPTION, APRIL_30, 100_000.0)
+    assert MARCH_31 not in nav_points(world.reports())
+
+
+def test_inception_needs_an_accepted_or_duplicate_leg(world: G100World) -> None:
+    world.alpaca.reject_sides = {"buy"}
+    world.run()
+    world.alpaca.reject_sides = set()
+    world.answer(False)
+
+    april = world.run(APRIL_EVENING)
+
+    assert april.tracking == TrackingExcluded(EXCLUDED_INCEPTION, APRIL_30, 100_000.0)

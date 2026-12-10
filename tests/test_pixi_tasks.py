@@ -77,3 +77,7 @@ def test_the_lock_resolves_plotly_7_1_0_and_defusedxml() -> None:
 
     assert "/plotly-7.1.0-" in lock
     assert "/defusedxml-" in lock
+
+
+def test_the_g100_cycle_task_runs_the_g100_book() -> None:
+    assert _manifest()["tasks"]["g100-cycle"] == "hedge-fund g100-cycle"

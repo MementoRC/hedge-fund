@@ -44,7 +44,7 @@ from hedge_fund.domain.g100 import (
     G100Tracking,
     TrackingExcluded,
 )
-from hedge_fund.domain.ledger import Fill
+from hedge_fund.domain.ledger import Fill, FillStatus, OrderState, SubmittedOrder
 from hedge_fund.domain.orders import Holding, OrderPlan
 from hedge_fund.domain.risk import Violation
 from hedge_fund.engine.allocation.g100_guards import check
@@ -52,15 +52,17 @@ from hedge_fund.engine.allocation.g100_plan import plan_rebalance
 from hedge_fund.engine.allocation.g100_window import (
     closed_month_end,
     delay_weekdays,
+    g100_fill_deadline,
     in_g100_window,
     month_end_evening,
     month_last_day,
 )
 from hedge_fund.engine.execution import MARKET_TZ, prepare_submission
-from hedge_fund.engine.ledger.g100_submitted import counts_as_submitted
+from hedge_fund.engine.ledger.g100_submitted import counts_as_submitted, g100_submitted_orders
+from hedge_fund.engine.ledger.validate import to_fill
 from hedge_fund.ports.account import SnapshotStore
 from hedge_fund.ports.approval import ApprovalGate
-from hedge_fund.ports.broker import Broker
+from hedge_fund.ports.broker import Broker, OrderDataError
 from hedge_fund.ports.etf_prices import EtfBarsProvider
 from hedge_fund.ports.g100_reports import G100ReportStore
 from hedge_fund.ports.ledger import FillStore
@@ -70,6 +72,13 @@ from hedge_fund.services.execution import execute_plan
 FETCH_DAYS = 10  # calendar days of closes fetched, ending at the closed month's last day
 MONTH_END_BAR_MISSING = "today's month-end bar not available yet; rerun later"
 NO_CLOSED_MONTH_BAR = "no bar for the closed month"
+INSPECT = "inspect in Alpaca"
+PAST_DEADLINE = (
+    "order still pending past the nominal deadline (a market holiday can cause this); "
+    "inspect it in Alpaca before rerunning"
+)
+
+_OPEN_STATES = frozenset({OrderState.PENDING, OrderState.UNRECOGNISED})
 
 
 class G100RefusedError(RuntimeError):
@@ -232,6 +241,7 @@ def _steps(deps: G100Deps, run: _Run, options: G100Options, held: ExitStack) -> 
     run.stage = "already_submitted"
     reports = deps.reports.load_all()
     _check_not_submitted(reports, as_of)
+    _settle(deps, run, broker, reports)
     equity = _read_account(deps, run, broker, as_of)
     plan = _plan(run, as_of, equity)
     if run.violations:
@@ -360,6 +370,94 @@ def _check_not_submitted(reports: Sequence[G100Report], as_of: date) -> None:
             f"as_of {as_of} is already submitted ({first.status.value} run started "
             f"{first.started_at.isoformat()}); the next settle reconciles it"
         )
+
+
+def _settle(deps: G100Deps, run: _Run, broker: Broker, reports: Sequence[G100Report]) -> None:
+    """Step 6, the first broker call: record a Fill for every leg that needs one and has none.
+
+    Then refuse (nothing is planned) on an acknowledged NOT_FOUND or an order-data error
+    ("inspect in Alpaca"), else while any earlier order is still pending, before or after its
+    nominal ``g100_fill_deadline``. The message never says to cancel.
+    """
+    run.stage = "settle"
+    orders = g100_submitted_orders(reports)
+    recorded = {fill.client_order_id for fill in deps.fills.load_all()}
+    at = deps.now()
+    pending: list[SubmittedOrder] = []
+    problems: list[str] = []
+    settled: list[tuple[Fill, float]] = []
+    for client_order_id in sorted(orders.keys() - recorded):
+        order = orders[client_order_id]
+        outcome = _lookup(broker, order, at)
+        if isinstance(outcome, Fill):
+            deps.fills.save(outcome)
+            settled.append((outcome, order.request.order.ref_price))
+        elif outcome is None:
+            pending.append(order)
+        else:
+            problems.append(f"{client_order_id} ({outcome})")
+    run.settled = tuple(settled)
+    if problems:
+        raise G100RefusedError(
+            f"{len(problems)} earlier G100 order(s) cannot be settled: {'; '.join(problems)}; "
+            f"{INSPECT}, nothing is planned"
+        )
+    if pending:
+        raise G100RefusedError(_pending_message(pending, at))
+
+
+def _lookup(broker: Broker, order: SubmittedOrder, at: datetime) -> Fill | str | None:
+    """The Fill to record, None while the order may still fill, or why it cannot be settled."""
+    client_order_id = order.request.client_order_id
+    try:
+        status = broker.order_status(client_order_id)
+    except OrderDataError as exc:
+        return f"order data error: {exc}"
+    if status.state is OrderState.NOT_FOUND:
+        if order.acknowledged:
+            return "acknowledged but not found at the broker"
+        if at < g100_fill_deadline(order.started_at):
+            return None
+        return _not_submitted(order, at)
+    if status.state in _OPEN_STATES:
+        return None
+    try:
+        return to_fill(status, order.request, cycle_as_of=order.cycle_as_of, recorded_at=at)
+    except ValueError as exc:
+        return f"order data error: {exc}"
+
+
+def _not_submitted(order: SubmittedOrder, at: datetime) -> Fill:
+    """An unacknowledged id the broker does not know after its deadline: never placed."""
+    request = order.request
+    return Fill(
+        client_order_id=request.client_order_id,
+        broker_order_id=None,
+        cycle_as_of=order.cycle_as_of,
+        ticker=request.order.ticker,
+        action=request.order.action,
+        requested_shares=request.order.shares,
+        filled_shares=0,
+        avg_price=None,
+        filled_at=None,
+        status=FillStatus.NOT_SUBMITTED,
+        recorded_at=at,
+    )
+
+
+def _pending_line(order: SubmittedOrder, at: datetime) -> str:
+    cid = order.request.client_order_id
+    if at >= g100_fill_deadline(order.started_at):
+        return f"{cid}: {PAST_DEADLINE}"
+    return f"{cid}: pending until its opening-auction fill (as_of {order.cycle_as_of})"
+
+
+def _pending_message(pending: Sequence[SubmittedOrder], at: datetime) -> str:
+    listed = "; ".join(_pending_line(order, at) for order in pending)
+    return (
+        f"{len(pending)} earlier G100 order(s) still pending at the broker, "
+        f"so no new orders: {listed}"
+    )
 
 
 def _read_account(deps: G100Deps, run: _Run, broker: Broker, as_of: date) -> float:

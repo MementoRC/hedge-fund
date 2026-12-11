@@ -485,6 +485,26 @@ def test_a_crash_mid_submission_records_every_prepared_id_as_sent(
     assert all(leg.status is None for leg in report.orders)
 
 
+def test_an_approval_that_crossed_into_a_new_auction_day_sends_nothing(world: G100World) -> None:
+    # started 19:30 ET on 03-31 (auction 04-01); approved 19:30 ET on 04-01 (auction 04-02)
+    world.gate = _LateAnswer(world.now, datetime(2025, 4, 1, 23, 30, tzinfo=UTC))
+
+    with pytest.raises(G100RefusedError, match="new auction day") as refused:
+        world.run()
+
+    assert refused.value.status is G100Status.WINDOW_CLOSED
+    assert world.alpaca.posted == []
+    assert _intents(world) == []
+    assert _only(world).status is G100Status.WINDOW_CLOSED
+
+
+def test_an_approval_within_the_same_auction_day_still_submits(world: G100World) -> None:
+    world.gate = _LateAnswer(world.now, datetime(2025, 4, 1, 13, 0, tzinfo=UTC))  # 09:00 EDT
+
+    assert world.run().status is G100Status.SUBMITTED
+    assert len(world.alpaca.posted) == 4
+
+
 def test_an_interrupt_after_the_orders_went_out_still_records_every_planned_id(
     world: G100World, monkeypatch: pytest.MonkeyPatch
 ) -> None:

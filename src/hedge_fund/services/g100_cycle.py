@@ -577,6 +577,13 @@ def _approve_and_submit(
             "nothing was submitted",
             G100Status.WINDOW_CLOSED,
         )
+    if g100_fill_deadline(at) != g100_fill_deadline(run.started_at):
+        raise G100RefusedError(
+            "approval crossed into a new auction day (started "
+            f"{run.started_at.astimezone(MARKET_TZ):%Y-%m-%d %H:%M} ET, approved "
+            f"{at.astimezone(MARKET_TZ):%Y-%m-%d %H:%M} ET): nothing was submitted; rerun",
+            G100Status.WINDOW_CLOSED,
+        )
     _execute(deps, run, broker, plan)
     return G100Status.SUBMITTED
 

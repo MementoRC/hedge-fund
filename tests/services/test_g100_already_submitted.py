@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from datetime import timedelta
 from pathlib import Path
 
@@ -13,7 +14,7 @@ from hedge_fund.domain.g100 import G100_TICKERS, G100Status
 from hedge_fund.engine.allocation.g100_tracking import nav_points
 from hedge_fund.services.g100_cycle import G100RefusedError
 from tests.cycle_world import Clock
-from tests.g100_world import MARCH_31, MARCH_EVENING, G100World, HardKill
+from tests.g100_world import APRIL_30, APRIL_EVENING, MARCH_31, MARCH_EVENING, G100World, HardKill
 
 LATER = MARCH_EVENING + timedelta(minutes=5)
 
@@ -25,11 +26,54 @@ def world(tmp_path: Path) -> G100World:
 
 def _refused_again(world: G100World) -> None:
     world.alpaca.calls.clear()
+    world.alpaca.looked_up.clear()
     world.answer(True)
-    with pytest.raises(G100RefusedError, match="already submitted"):
+    with pytest.raises(G100RefusedError, match="already submitted") as refused:
         world.run(LATER)
+    assert "the next run's settle reconciles it" in str(refused.value)
     assert world.alpaca.calls == []
+    assert world.alpaca.looked_up == []  # the unfilled orders are not even looked up
     assert world.reports()[-1].failed_stage == "already_submitted"
+
+
+def test_a_submitted_report_of_an_earlier_month_does_not_block_this_month(
+    world: G100World,
+) -> None:
+    march = world.run()
+    world.fill_all(march)
+    world.answer(True)
+
+    april = world.run(APRIL_EVENING)
+
+    assert (march.as_of, april.as_of) == (MARCH_31, APRIL_30)
+    assert april.status is G100Status.SUBMITTED
+
+
+@pytest.mark.parametrize(
+    ("name", "body"),
+    [
+        pytest.param("2025-03-28_20250328T233000Z.json", "{not json", id="corrupt-report"),
+        pytest.param("2025-03-28_20250328T233000Z.json", "{}", id="report-missing-fields"),
+        pytest.param("2025-03-28_20250328T233000Z.intent.json", "[1", id="corrupt-intent"),
+        pytest.param("2025-03-28_20250328T233000Z.json", None, id="unreadable-report"),
+    ],
+)
+def test_an_unreadable_prior_report_or_intent_stops_the_run_before_any_broker_call(
+    world: G100World, name: str, body: str | None
+) -> None:
+    runs = world.root / "runs"
+    runs.mkdir(parents=True)
+    if body is None:
+        (runs / name).mkdir()  # reading a directory raises IsADirectoryError
+    else:
+        (runs / name).write_text(body, encoding="utf-8")
+
+    with pytest.raises(ValueError, match=re.escape(f"{name}: unreadable G100 report")):
+        world.run()
+
+    assert world.alpaca.calls == []
+    assert world.alpaca.posted == []
+    assert world.gate.summaries == []
 
 
 def test_a_submitted_month_is_refused_before_any_broker_call(world: G100World) -> None:

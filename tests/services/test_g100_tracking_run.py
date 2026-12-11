@@ -13,6 +13,7 @@ from hedge_fund.domain.g100 import (
     EXCLUDED_INCEPTION,
     EXCLUDED_LATE,
     G100_TICKERS,
+    TARGETS,
     G100Report,
     G100Status,
     G100Tracking,
@@ -21,6 +22,7 @@ from hedge_fund.domain.g100 import (
 from hedge_fund.engine.allocation.backtest import simulate
 from hedge_fund.engine.allocation.g100_tracking import G100_PAPER, nav_points
 from hedge_fund.ports.data import DataProviderError
+from hedge_fund.services import g100_cycle
 from hedge_fund.services.g100_cycle import TRACKING_UNAVAILABLE, G100RefusedError
 from tests.cycle_world import Clock
 from tests.g100_world import APRIL_30, APRIL_EVENING, APRIL_FILL, MARCH_31, MARCH_EVENING, G100World
@@ -82,7 +84,13 @@ def test_the_second_month_tracks_the_paper_book_against_the_simulation(world: G1
     assert tracking.residual_cash_weight == pytest.approx(
         (world.alpaca.equity - invested) / world.alpaca.equity
     )
-    assert set(tracking.weight_drift) == set(G100_TICKERS)
+    assert tracking.weight_drift == pytest.approx(
+        {
+            ticker: world.alpaca.positions[ticker] * float(closes[ticker]) / world.alpaca.equity
+            - TARGETS[ticker]
+            for ticker in G100_TICKERS
+        }
+    )
     assert world.cached_days == [APRIL_30 + timedelta(days=1)]  # the raw cache's clock
 
 
@@ -101,6 +109,51 @@ def test_a_tracking_failure_never_aborts_the_run(world: G100World, error: Except
     assert april.status is G100Status.SUBMITTED
     assert april.planned_orders is not None
     assert {leg.status for leg in april.orders} == {SubmitStatus.ACCEPTED}
+
+
+@pytest.mark.parametrize("name", ["simulate", "track"])
+def test_a_failure_inside_the_simulation_or_the_tracking_math_is_unavailable_not_fatal(
+    world: G100World, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    march = world.run()
+    world.fill_all(march)
+    world.answer(True)
+
+    def too_short(*args: object, **kwargs: object) -> object:
+        raise ValueError("bars too short")
+
+    monkeypatch.setattr(g100_cycle, name, too_short)
+
+    april = world.run(APRIL_EVENING)
+
+    assert april.tracking == TrackingExcluded(f"{TRACKING_UNAVAILABLE}: bars too short", None, None)
+    assert april.status is G100Status.SUBMITTED
+    assert {leg.status for leg in april.orders} == {SubmitStatus.ACCEPTED}
+
+
+def test_a_dry_run_report_carries_the_tracking_block(world: G100World) -> None:
+    march = world.run()
+    world.fill_all(march)
+    for leg in march.orders:
+        world.alpaca.positions[leg.request.order.ticker] = leg.request.order.shares
+
+    dry = world.run(APRIL_EVENING, dry_run=True)
+
+    assert dry.status is G100Status.DRY_RUN
+    assert isinstance(dry.tracking, G100Tracking)
+    assert world.reports()[-1] == dry
+
+
+def test_a_rerun_in_the_inception_month_is_excluded_as_inception(world: G100World) -> None:
+    world.answer(False)
+    assert world.run().status is G100Status.DECLINED  # nothing was sent: no inception yet
+    world.answer(True)
+
+    rerun = world.run(MARCH_EVENING + timedelta(minutes=5))
+
+    assert rerun.status is G100Status.SUBMITTED
+    assert rerun.tracking == TrackingExcluded(EXCLUDED_INCEPTION, MARCH_31, 100_000.0)
+    assert world.cached_days == []
 
 
 def test_a_tracking_excluded_run_is_left_out_and_cannot_set_inception(world: G100World) -> None:

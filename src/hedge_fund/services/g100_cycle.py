@@ -73,6 +73,7 @@ from hedge_fund.engine.ledger.g100_submitted import (
     g100_submitted_orders,
     previous_cycle_orders,
 )
+from hedge_fund.engine.ledger.open_order import is_open
 from hedge_fund.engine.ledger.validate import to_fill
 from hedge_fund.ports.account import SnapshotStore
 from hedge_fund.ports.approval import ApprovalGate
@@ -93,8 +94,6 @@ PAST_DEADLINE = (
     "inspect it in Alpaca before rerunning"
 )
 TRACKING_UNAVAILABLE = "tracking unavailable"
-
-_OPEN_STATES = frozenset({OrderState.PENDING, OrderState.UNRECOGNISED})
 
 
 class G100RefusedError(RuntimeError):
@@ -384,7 +383,7 @@ def _check_not_submitted(reports: Sequence[G100Report], as_of: date) -> None:
         first = used[0]
         raise G100RefusedError(
             f"as_of {as_of} is already submitted ({first.status.value} run started "
-            f"{first.started_at.isoformat()}); the next settle reconciles it"
+            f"{first.started_at.isoformat()}); the next run's settle reconciles it"
         )
 
 
@@ -399,17 +398,18 @@ def _settle(deps: G100Deps, run: _Run, broker: Broker, reports: Sequence[G100Rep
     orders = g100_submitted_orders(reports)
     recorded = {fill.client_order_id for fill in deps.fills.load_all()}
     at = deps.now()
-    pending: list[SubmittedOrder] = []
+    pending: list[tuple[SubmittedOrder, datetime]] = []
     problems: list[str] = []
     for client_order_id in sorted(orders.keys() - recorded):
         order = orders[client_order_id]
-        outcome = _lookup(broker, order, at)
-        if isinstance(outcome, Fill):
-            deps.fills.save(outcome)
-        elif outcome is None:
-            pending.append(order)
+        deadline = g100_fill_deadline(order.started_at)
+        outcome = _lookup(broker, order, deadline, at)
+        if isinstance(outcome, _Settled):
+            deps.fills.save(outcome.fill)
+        elif isinstance(outcome, _Pending):
+            pending.append((order, deadline))
         else:
-            problems.append(f"{client_order_id} ({outcome})")
+            problems.append(f"{client_order_id} ({outcome.reason})")
     if problems:
         raise G100RefusedError(
             f"{len(problems)} earlier G100 order(s) cannot be settled: {'; '.join(problems)}; "
@@ -419,25 +419,44 @@ def _settle(deps: G100Deps, run: _Run, broker: Broker, reports: Sequence[G100Rep
         raise G100RefusedError(_pending_message(pending, at))
 
 
-def _lookup(broker: Broker, order: SubmittedOrder, at: datetime) -> Fill | str | None:
-    """The Fill to record, None while the order may still fill, or why it cannot be settled."""
-    client_order_id = order.request.client_order_id
+@dataclass(frozen=True)
+class _Settled:
+    """The order is final: ``fill`` is to be recorded."""
+
+    fill: Fill
+
+
+@dataclass(frozen=True)
+class _Pending:
+    """The order may still fill."""
+
+
+@dataclass(frozen=True)
+class _Unsettled:
+    """The order cannot be settled; ``reason`` says why."""
+
+    reason: str
+
+
+def _lookup(
+    broker: Broker, order: SubmittedOrder, deadline: datetime, at: datetime
+) -> _Settled | _Pending | _Unsettled:
+    """What settle does with one earlier order, given its nominal fill ``deadline``."""
     try:
-        status = broker.order_status(client_order_id)
+        status = broker.order_status(order.request.client_order_id)
     except OrderDataError as exc:
-        return f"order data error: {exc}"
+        return _Unsettled(f"order data error: {exc}")
+    if status.state is OrderState.NOT_FOUND and order.acknowledged:
+        return _Unsettled("acknowledged but not found at the broker")
+    if is_open(status.state, acknowledged=order.acknowledged, deadline=deadline, now=at):
+        return _Pending()
     if status.state is OrderState.NOT_FOUND:
-        if order.acknowledged:
-            return "acknowledged but not found at the broker"
-        if at < g100_fill_deadline(order.started_at):
-            return None
-        return _not_submitted(order, at)
-    if status.state in _OPEN_STATES:
-        return None
+        return _Settled(_not_submitted(order, at))
     try:
-        return to_fill(status, order.request, cycle_as_of=order.cycle_as_of, recorded_at=at)
+        fill = to_fill(status, order.request, cycle_as_of=order.cycle_as_of, recorded_at=at)
     except ValueError as exc:
-        return f"order data error: {exc}"
+        return _Unsettled(f"order data error: {exc}")
+    return _Settled(fill)
 
 
 def _not_submitted(order: SubmittedOrder, at: datetime) -> Fill:
@@ -458,15 +477,15 @@ def _not_submitted(order: SubmittedOrder, at: datetime) -> Fill:
     )
 
 
-def _pending_line(order: SubmittedOrder, at: datetime) -> str:
+def _pending_line(order: SubmittedOrder, deadline: datetime, at: datetime) -> str:
     cid = order.request.client_order_id
-    if at >= g100_fill_deadline(order.started_at):
+    if at >= deadline:
         return f"{cid}: {PAST_DEADLINE}"
     return f"{cid}: pending until its opening-auction fill (as_of {order.cycle_as_of})"
 
 
-def _pending_message(pending: Sequence[SubmittedOrder], at: datetime) -> str:
-    listed = "; ".join(_pending_line(order, at) for order in pending)
+def _pending_message(pending: Sequence[tuple[SubmittedOrder, datetime]], at: datetime) -> str:
+    listed = "; ".join(_pending_line(order, deadline, at) for order, deadline in pending)
     return (
         f"{len(pending)} earlier G100 order(s) still pending at the broker, "
         f"so no new orders: {listed}"
@@ -510,8 +529,10 @@ def _track(
     itself), are ``tracking: excluded``; the latter records its own as_of and equity. The
     simulation reads raw bars from inception to as_of through the book's cache, its clock at
     as_of + 1 day. Slippage covers every recorded fill of the previous submitted cycle,
-    whichever run settled it. Tracking never aborts a run: a bars failure (DataProviderError) or
-    unusable bars (ValueError from ``simulate`` / ``track``) is ``tracking unavailable``.
+    whichever run settled it; one unusable fill (``slippage`` raises ValueError) makes the whole
+    block ``tracking unavailable``, deliberately: a bad fill is not left out. Tracking never
+    aborts a run: a bars failure (DataProviderError) or unusable bars (ValueError from
+    ``simulate`` / ``track``) is ``tracking unavailable``.
     """
     run.stage = "tracking"
     if run.tracking_excluded:

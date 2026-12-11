@@ -3,13 +3,15 @@
 the book's P&L (Layer 7b) and ``hedge-fund verify`` scores the stored research ratings
 against what followed (Layer 7d). ``hedge-fund backtest snapshot`` freezes point-in-time
 data for the offline backtest and ``hedge-fund backtest run`` replays it (Layer 8).
-``hedge-fund demo build`` writes the synthetic demo world (a frozen store and a backtest run over it).
+``hedge-fund demo build`` writes the synthetic demo world (a frozen store and a backtest run
+over it).
 ``hedge-fund site build`` renders a demo or backtest root into the site's generated result pages.
 ``hedge-fund g100-cycle`` runs one month of the G100 paper book in its own Alpaca paper account.
 
 This is the only composition root: ``build_deps``, ``build_settle_deps``,
 ``build_attribute_deps``, ``build_verify_deps``, ``build_snapshot_sources``,
-``build_backtest_deps`` (simulated broker only), ``build_g100_deps`` and ``hedge-fund demo build`` build the adapters
+``build_backtest_deps`` (simulated broker only), ``build_g100_deps`` and
+``hedge-fund demo build`` build the adapters
 and ``clock`` is the only clock read.
 Tests replace them. Paper trading only.
 """
@@ -32,7 +34,7 @@ from hedge_fund.adapters.account import JsonBreakerResetStore, JsonSnapshotStore
 from hedge_fund.adapters.account.file_lock import FileCycleLock
 from hedge_fund.adapters.approval import ConsoleApprovalGate
 from hedge_fund.adapters.approval.auto import AutoApprovalGate
-from hedge_fund.adapters.approval.console import _stdin_is_interactive
+from hedge_fund.adapters.approval.console import stdin_is_interactive
 from hedge_fund.adapters.attribution import JsonAttributionReportStore
 from hedge_fund.adapters.attribution.json_report import ATTRIBUTIONS_DIR
 from hedge_fund.adapters.backtest.coverage_report import save_coverage_report
@@ -202,6 +204,7 @@ _G100_EXIT: Mapping[G100Status, int] = {
     G100Status.DRY_RUN: 0,
     G100Status.VETOED: 2,
 }
+_APCA_ENV_PREFIXES = ("G100_APCA_", "APCA_")
 _OVER_BUDGET: Mapping[bool | None, str] = {None: "n/a", True: "yes", False: "no"}
 _HALT_VERDICTS: Mapping[CycleOutcome, str] = {  # one label per member of HALT_OUTCOMES
     CycleOutcome.HALTED_PREFLIGHT: "halted, preflight",
@@ -338,7 +341,7 @@ def build_g100_deps(root: Path) -> G100Deps:
         ),
         now=clock,
         gate=ConsoleApprovalGate(),
-        is_interactive=_stdin_is_interactive,
+        is_interactive=stdin_is_interactive,
         lock=FileCycleLock(root),
         reports=JsonG100ReportStore(root),
         fills=JsonFillStore(root),
@@ -829,7 +832,11 @@ def g100_cycle(
         ),
     ] = None,
     dry_run: Annotated[
-        bool, typer.Option("--dry-run", help="Plan, guard and summarise; no orders, no snapshot.")
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Plan, guard and summarise; no orders, no snapshot (settle still records fills).",
+        ),
     ] = False,
     any_time: Annotated[
         bool, typer.Option("--any-time", help="Dry runs only: skip the G100 window check.")
@@ -849,9 +856,13 @@ def g100_cycle(
     """
     # A relative root is anchored to the project, as static-mix does, so the stock root
     # (DEFAULT_STATIC_MIX_ROOT under the project) is recognised from any cwd.
-    root = root if root.is_absolute() else _project_root() / root
-    stock_root = _project_root() / DEFAULT_STATIC_MIX_ROOT
-    if root.resolve() == stock_root.resolve() or holds_stock_reports(root):
+    try:
+        root = root if root.is_absolute() else _project_root() / root
+        stock_root = _project_root() / DEFAULT_STATIC_MIX_ROOT
+        is_stock_root = root.resolve() == stock_root.resolve() or holds_stock_reports(root)
+    except OSError as exc:
+        _fail(f"cannot inspect --root {root}: {type(exc).__name__}: {exc}", exc)
+    if is_stock_root:
         typer.echo(
             f"error: --root {root} is the stock cycle's root or holds its reports; "
             "use a separate G100 root",
@@ -876,9 +887,25 @@ def g100_cycle(
     except KeyboardInterrupt as exc:
         _fail(f"interrupted; the partial report is under {runs}", exc)
     except Exception as exc:
-        _fail(f"{type(exc).__name__}: {exc}; the partial report is under {runs}", exc)
+        _fail(_redacted(f"{type(exc).__name__}: {exc}; the partial report is under {runs}"), exc)
     typer.echo(_g100_summary(report, runs))
-    raise typer.Exit(_G100_EXIT[report.status])
+    raise typer.Exit(_G100_EXIT.get(report.status, 1))
+
+
+def _redacted(text: str) -> str:
+    """``text`` with the value of every set ``G100_APCA_*`` / ``APCA_*`` variable masked."""
+    secrets = sorted(
+        {
+            value
+            for name, value in os.environ.items()
+            if name.startswith(_APCA_ENV_PREFIXES) and value
+        },
+        key=len,
+        reverse=True,
+    )
+    for value in secrets:
+        text = text.replace(value, "<redacted>")
+    return text
 
 
 def _g100_summary(report: G100Report, runs: Path) -> str:

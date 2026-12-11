@@ -89,8 +89,8 @@ class G100Tracking:
 
     ``sim_nav`` is the simulated NAV at as_of x inception equity; ``tracking_error`` is None
     below MIN_TRACKED_POINTS tracked points; ``weight_drift`` and ``residual_cash_weight`` are
-    pre-trade; ``slippage`` maps the client_order_id of each fill settled in this run to
-    ``side_sign x (avg_price / ref_price - 1)``.
+    pre-trade; ``slippage`` maps the client_order_id of each recorded fill of the previous
+    submitted cycle, whichever run settled it, to ``side_sign x (avg_price / ref_price - 1)``.
     """
 
     inception_as_of: date

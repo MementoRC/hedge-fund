@@ -87,6 +87,50 @@ def test_canceled_and_expired_orders_are_zero_fills(world: G100World) -> None:
     assert {fills[cid].status for cid in rest} == {FillStatus.FILLED}
 
 
+def test_a_partially_filled_then_canceled_order_records_the_shares_it_filled(
+    world: G100World,
+) -> None:
+    march = world.run()
+    partial, *rest = _ids(march)
+    world.alpaca.fill(partial, 100.0, APRIL_FILL)
+    world.alpaca.orders[partial].update(status="canceled", filled_qty="1")
+    for cid in rest:
+        world.alpaca.fill(cid, 100.0, APRIL_FILL)
+    world.answer(False)
+
+    world.run(APRIL_EVENING)
+
+    fill = _fills(world)[partial]
+    requested = march.orders[0].request.order.shares
+    assert requested > 1
+    assert (fill.status, fill.filled_shares, fill.requested_shares) == (
+        FillStatus.PARTIAL_TERMINAL,
+        1,
+        requested,
+    )
+    assert (fill.avg_price, fill.filled_at) == (100.0, APRIL_FILL)
+
+
+def test_problem_orders_and_pending_orders_together_report_the_problems(
+    world: G100World,
+) -> None:
+    march = world.run()
+    bad, gone, *_pending = _ids(march)
+    world.alpaca.lookup_bodies[bad] = {"client_order_id": bad, "asset_class": "crypto"}
+    del world.alpaca.orders[gone]  # acknowledged, so not found is a problem too
+
+    with pytest.raises(G100RefusedError) as refused:
+        world.run(APRIL_EVENING)  # the other two stay accepted, so they are pending
+
+    message = str(refused.value)
+    assert "2 earlier G100 order(s) cannot be settled" in message
+    assert INSPECT in message
+    assert bad in message
+    assert gone in message
+    assert "still pending" not in message
+    assert PAST_DEADLINE not in message
+
+
 def test_a_pending_order_before_its_deadline_blocks_the_run(world: G100World) -> None:
     march = world.run()
 
@@ -196,7 +240,9 @@ def test_a_run_settles_an_intent_file_left_by_a_hard_kill(world: G100World) -> N
     with pytest.raises(HardKill):
         world.run()
     placed = world.alpaca.posted[0]
-    planned = world.reports()[0].planned_client_order_ids  # the intent is the only record
+    [intent] = world.reports()  # the intent is the only record
+    assert intent.status is G100Status.INTERRUPTED
+    planned = intent.planned_client_order_ids
     assert len(planned) > 1
     world.alpaca.killed = False  # a new process
     world.alpaca.kill_after_posts = None

@@ -15,7 +15,7 @@ from hedge_fund import cli
 from hedge_fund.adapters.account import JsonSnapshotStore
 from hedge_fund.adapters.account.file_lock import FileCycleLock
 from hedge_fund.adapters.approval import ConsoleApprovalGate
-from hedge_fund.adapters.approval.console import _stdin_is_interactive
+from hedge_fund.adapters.approval.console import stdin_is_interactive
 from hedge_fund.adapters.broker import AlpacaPaperBroker
 from hedge_fund.adapters.data.etf_cache import CachingEtfBars
 from hedge_fund.adapters.data.yfinance_etf import YFinanceEtfBars
@@ -25,6 +25,7 @@ from hedge_fund.domain.g100 import G100Status
 from hedge_fund.ports.data import DataProviderError
 from hedge_fund.services.g100_cycle import G100Keys
 from tests.cycle_world import Clock
+from tests.g100_factories import report as g100_report
 from tests.g100_world import (
     APRIL_EVENING,
     APRIL_MIDDAY,
@@ -86,7 +87,8 @@ def test_a_declined_run_exits_0(world: G100World) -> None:
 
     result = _at(world)
 
-    assert (result.exit_code, "status: declined" in result.output) == (0, True)
+    assert result.exit_code == 0
+    assert "status: declined" in result.output
 
 
 def test_a_veto_exits_2_with_the_violations(world: G100World) -> None:
@@ -164,6 +166,27 @@ def test_an_unsaved_report_still_prints_the_summary(
     assert result.exit_code == 1
     assert "status: dry-run" in result.output
     assert "the G100 report was not saved" in result.stderr
+
+
+_EXIT_0_OR_2 = {
+    G100Status.SUBMITTED: 0,
+    G100Status.NO_TRADES: 0,
+    G100Status.DECLINED: 0,
+    G100Status.DRY_RUN: 0,
+    G100Status.VETOED: 2,
+}
+
+
+@pytest.mark.parametrize("status", list(G100Status), ids=lambda status: status.value)
+def test_every_status_has_an_exit_code_and_an_unmapped_one_is_1(
+    world: G100World, monkeypatch: pytest.MonkeyPatch, status: G100Status
+) -> None:
+    monkeypatch.setattr(cli, "run_g100_cycle", lambda deps, options: g100_report(status=status))
+
+    result = _at(world)
+
+    assert result.exit_code == _EXIT_0_OR_2.get(status, 1)
+    assert f"status: {status.value}" in result.output
 
 
 def test_the_second_month_prints_the_tracking_line(world: G100World) -> None:
@@ -256,6 +279,95 @@ def test_the_stock_key_id_as_the_g100_key_is_refused(
     assert built == []
 
 
+def test_an_unreadable_root_exits_1_with_a_message(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def denied(root: Path) -> bool:
+        raise PermissionError("denied")
+
+    built: list[Path] = []
+    monkeypatch.setattr(cli, "holds_stock_reports", denied)
+    monkeypatch.setattr(cli, "build_g100_deps", lambda root: built.append(root))
+
+    result = _invoke("--root", str(tmp_path / "book"))
+
+    assert result.exit_code == 1
+    assert "cannot inspect --root" in result.stderr
+    assert "PermissionError: denied" in result.stderr
+    assert built == []
+
+
+# --- the keys never reach the terminal ----------------------------------------------------
+
+_KEYS = {
+    "G100_APCA_API_KEY_ID": "g100-key-7f3a91",
+    "G100_APCA_API_SECRET_KEY": "g100-secret-c41d08",
+    "APCA_API_KEY_ID": "stock-key-52be77",
+    "APCA_API_SECRET_KEY": "stock-secret-9a0e13",
+}
+
+
+def _leak(world: G100World) -> None:
+    world.fresh_error = DataProviderError("401 for " + " and ".join(_KEYS.values()))
+
+
+@pytest.fixture
+def keys(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    for name, value in _KEYS.items():
+        monkeypatch.setenv(name, value)
+    return _KEYS
+
+
+@pytest.mark.parametrize(
+    "setup",
+    [
+        pytest.param(lambda w: None, id="submitted"),
+        pytest.param(lambda w: setattr(w, "now", Clock(APRIL_MIDDAY)), id="window"),
+        pytest.param(lambda w: setattr(w, "interactive", False), id="no-tty"),
+        pytest.param(lambda w: setattr(w.alpaca, "positions", {"QQQ": 5}), id="veto"),
+        pytest.param(
+            lambda w: setattr(w.alpaca, "post_error", KeyboardInterrupt()), id="interrupt"
+        ),
+        pytest.param(_leak, id="exception-quoting-the-keys"),
+    ],
+)
+def test_the_key_values_never_reach_stdout_or_stderr(
+    world: G100World, keys: dict[str, str], setup
+) -> None:
+    setup(world)
+
+    result = _at(world)
+
+    for value in keys.values():
+        assert value not in result.stdout
+        assert value not in result.stderr
+
+
+def test_an_exception_quoting_a_key_is_redacted(world: G100World, keys: dict[str, str]) -> None:
+    _leak(world)
+
+    result = _at(world)
+
+    assert result.exit_code == 1
+    assert "DataProviderError: 401 for <redacted> and <redacted>" in result.stderr
+    assert result.stderr.count("<redacted>") == len(keys)
+
+
+def test_the_real_key_refusals_never_print_the_key_values(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, keys: dict[str, str]
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_KEY_ID", keys["APCA_API_KEY_ID"])  # the same account
+    monkeypatch.setattr(cli, "clock", Clock(MARCH_EVENING))
+
+    result = _invoke("--root", str(tmp_path))
+
+    assert result.exit_code == 1
+    assert "equals the stock APCA_API_KEY_ID" in result.stderr
+    for value in keys.values():
+        assert value not in result.stdout
+        assert value not in result.stderr
+
+
 def test_build_g100_deps_wires_the_real_adapters(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -277,7 +389,7 @@ def test_build_g100_deps_wires_the_real_adapters(
     assert (cached._inner._auto_adjust, cached._inner._clock()) == (False, day)
     assert deps.now is cli.clock
     assert isinstance(deps.gate, ConsoleApprovalGate)
-    assert deps.is_interactive is _stdin_is_interactive
+    assert deps.is_interactive is stdin_is_interactive
     assert isinstance(deps.lock, FileCycleLock)
     assert deps.lock.path == tmp_path / "cycle.lock"
     assert isinstance(deps.reports, JsonG100ReportStore)

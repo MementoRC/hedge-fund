@@ -85,23 +85,23 @@ def _needs_fill(report: G100Report) -> list[tuple[OrderRequest, bool]]:
             found.append((leg.request, False))
     if report.execution_interrupted:
         known = {request.client_order_id for request, _ in found}
-        requests = _planned_requests(report)
+        by_id = _planned_requests(report)
         found.extend(
-            (requests[cid], False)
+            (by_id[cid], False)
             for cid in report.planned_client_order_ids
-            if cid not in known and cid in requests
+            if cid not in known and cid in by_id
         )
     return found
 
 
 def _planned_requests(report: G100Report) -> dict[str, OrderRequest]:
     """Requests by id from the legs and the prepared plan; a planned id in neither has no request."""
-    requests = {leg.request.client_order_id: leg.request for leg in report.orders}
+    by_id = {leg.request.client_order_id: leg.request for leg in report.orders}
     if report.planned_orders is not None:
         try:
             prepared = prepare_submission(report.planned_orders)
         except ValueError:
-            return requests
-        for request in (*prepared.reducing, *prepared.opening):
-            requests.setdefault(request.client_order_id, request)
-    return requests
+            return by_id
+        for order_request in (*prepared.reducing, *prepared.opening):
+            by_id.setdefault(order_request.client_order_id, order_request)
+    return by_id

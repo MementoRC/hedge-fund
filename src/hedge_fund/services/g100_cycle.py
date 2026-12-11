@@ -608,19 +608,19 @@ def _execute(deps: G100Deps, run: _Run, broker: Broker, plan: OrderPlan) -> None
     run.legs = legs
     try:
         execution = execute_plan(plan, broker)
+        run.legs = tuple(
+            G100Leg(
+                request=result.request,
+                status=result.status,
+                broker_order_id=result.broker_order_id,
+                reason=result.reason,
+            )
+            for result in execution.results
+        )
     except BaseException:
         run.interrupted = True
         run.planned_ids = ids
         raise
-    run.legs = tuple(
-        G100Leg(
-            request=result.request,
-            status=result.status,
-            broker_order_id=result.broker_order_id,
-            reason=result.reason,
-        )
-        for result in execution.results
-    )
 
 
 def plan_summary(plan: OrderPlan, equity: float) -> str:

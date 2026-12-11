@@ -438,6 +438,20 @@ def test_an_intent_is_write_once(tmp_path: Path) -> None:
         store.save_intent(_intent())
 
 
+def test_an_intent_is_refused_when_a_report_holds_the_same_name(tmp_path: Path) -> None:
+    # two runs of one as_of in the same UTC second: the later final report could never be
+    # saved and load_all would drop its intent, so nothing may be sent
+    store = JsonG100ReportStore(tmp_path)
+    store.save(report())
+
+    with pytest.raises(FileExistsError, match="report"):
+        store.save_intent(_intent())
+
+    assert [path.name for path in (tmp_path / "runs").iterdir()] == [
+        "2025-03-31_20250331T233000Z.json"
+    ]
+
+
 def test_a_missing_runs_directory_loads_nothing(tmp_path: Path) -> None:
     assert JsonG100ReportStore(tmp_path).load_all() == ()
 

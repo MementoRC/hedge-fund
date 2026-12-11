@@ -53,7 +53,14 @@ class JsonG100ReportStore:
         self._write(self._path(report, ".json"), report, "a G100 report for a run")
 
     def save_intent(self, report: G100Report) -> None:
-        """Write ``<stem>.intent.json`` atomically (same checks as ``save``)."""
+        """Write ``<stem>.intent.json`` atomically (same checks as ``save``).
+
+        FileExistsError, writing nothing, if the final report name is taken too: that run's own
+        report could never be saved and ``load_all`` would drop this intent.
+        """
+        final = self._path(report, ".json")
+        if final.exists():
+            raise FileExistsError(f"{final}: a G100 report for a run started in this second exists")
         self._write(self._path(report, INTENT_SUFFIX), report, "a G100 intent for a run")
 
     def discard_intent(self, report: G100Report) -> None:

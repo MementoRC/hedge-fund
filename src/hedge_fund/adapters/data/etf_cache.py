@@ -79,6 +79,9 @@ class CachingEtfBars:
             return None  # a corrupt cache is a miss and is overwritten by the refetch
 
     def _write(self, bars: EtfBars, tickers: list[str], start: date, end: date) -> None:
+        # coverage goes first and returns last: an interrupted refresh leaves files without
+        # coverage (a miss), never old coverage beside bars of two generations
+        (self._dir / "coverage.json").unlink(missing_ok=True)
         atomic_write(self._dir / "opens.parquet", bars.opens.to_parquet)
         atomic_write(self._dir / "closes.parquet", bars.closes.to_parquet)
         span = json.dumps({"tickers": tickers, "start": start.isoformat(), "end": end.isoformat()})

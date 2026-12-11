@@ -20,6 +20,7 @@ from hedge_fund.engine.ledger.g100_submitted import counts_as_submitted, g100_su
 from hedge_fund.ports.data import DataProviderError
 from hedge_fund.ports.etf_prices import EtfBars
 from hedge_fund.ports.lock import CycleLockedError
+from hedge_fund.services import g100_cycle
 from hedge_fund.services.g100_cycle import (
     MONTH_END_BAR_MISSING,
     NO_CLOSED_MONTH_BAR,
@@ -482,6 +483,30 @@ def test_a_crash_mid_submission_records_every_prepared_id_as_sent(
         leg.request.client_order_id for leg in report.orders
     )
     assert all(leg.status is None for leg in report.orders)
+
+
+def test_an_interrupt_after_the_orders_went_out_still_records_every_planned_id(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the interrupt lands while the result legs are built, after execute_plan returned
+    real_leg = g100_cycle.G100Leg
+    built: list[object] = []
+
+    def leg(**kwargs: object) -> object:
+        if len(built) == 4:  # the four intent legs are built; this is the first result leg
+            raise KeyboardInterrupt
+        built.append(kwargs)
+        return real_leg(**kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(g100_cycle, "G100Leg", leg)
+
+    with pytest.raises(KeyboardInterrupt):
+        world.run()
+
+    assert len(world.alpaca.posted) == 4
+    report = _only(world)
+    assert (report.status, report.execution_interrupted) == (G100Status.INTERRUPTED, True)
+    assert len(report.planned_client_order_ids) == 4
 
 
 @pytest.mark.parametrize(

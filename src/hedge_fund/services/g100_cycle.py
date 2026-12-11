@@ -68,7 +68,11 @@ from hedge_fund.engine.allocation.g100_window import (
     month_last_day,
 )
 from hedge_fund.engine.execution import MARKET_TZ, prepare_submission
-from hedge_fund.engine.ledger.g100_submitted import counts_as_submitted, g100_submitted_orders
+from hedge_fund.engine.ledger.g100_submitted import (
+    counts_as_submitted,
+    g100_submitted_orders,
+    previous_cycle_orders,
+)
 from hedge_fund.engine.ledger.validate import to_fill
 from hedge_fund.ports.account import SnapshotStore
 from hedge_fund.ports.approval import ApprovalGate
@@ -176,7 +180,6 @@ class _Run:
     approval: Approval = Approval.NOT_ASKED
     tracking: G100Tracking | TrackingExcluded | None = None
     intent: G100Report | None = None  # saved before the first order is sent
-    settled: tuple[tuple[Fill, float], ...] = ()  # this run's settled fills, with ref price
 
     def report(
         self, status: G100Status, error: BaseException | None, finished_at: datetime
@@ -398,18 +401,15 @@ def _settle(deps: G100Deps, run: _Run, broker: Broker, reports: Sequence[G100Rep
     at = deps.now()
     pending: list[SubmittedOrder] = []
     problems: list[str] = []
-    settled: list[tuple[Fill, float]] = []
     for client_order_id in sorted(orders.keys() - recorded):
         order = orders[client_order_id]
         outcome = _lookup(broker, order, at)
         if isinstance(outcome, Fill):
             deps.fills.save(outcome)
-            settled.append((outcome, order.request.order.ref_price))
         elif outcome is None:
             pending.append(order)
         else:
             problems.append(f"{client_order_id} ({outcome})")
-    run.settled = tuple(settled)
     if problems:
         raise G100RefusedError(
             f"{len(problems)} earlier G100 order(s) cannot be settled: {'; '.join(problems)}; "
@@ -509,7 +509,8 @@ def _track(
     A ``tracking_excluded`` run, and a run with no earlier inception (the inception cycle
     itself), are ``tracking: excluded``; the latter records its own as_of and equity. The
     simulation reads raw bars from inception to as_of through the book's cache, its clock at
-    as_of + 1 day. Tracking never aborts a run: a bars failure (DataProviderError) or
+    as_of + 1 day. Slippage covers every recorded fill of the previous submitted cycle,
+    whichever run settled it. Tracking never aborts a run: a bars failure (DataProviderError) or
     unusable bars (ValueError from ``simulate`` / ``track``) is ``tracking unavailable``.
     """
     run.stage = "tracking"
@@ -531,14 +532,22 @@ def _track(
             paper={**nav_points(reports), as_of: equity},
             holdings=run.holdings,
             prices=run.prices,
-            slippages={
-                fill.client_order_id: slippage(fill, ref_price)
-                for fill, ref_price in run.settled
-                if fill.filled_shares > 0
-            },
+            slippages=_previous_slippages(deps, reports, as_of),
         )
     except (DataProviderError, ValueError) as exc:
         return TrackingExcluded(f"{TRACKING_UNAVAILABLE}: {exc}", None, None)
+
+
+def _previous_slippages(
+    deps: G100Deps, reports: Sequence[G100Report], as_of: date
+) -> dict[str, float]:
+    """Slippage of every recorded fill of the previous submitted cycle, whichever run settled it."""
+    orders = previous_cycle_orders(reports, as_of)
+    return {
+        fill.client_order_id: slippage(fill, orders[fill.client_order_id].request.order.ref_price)
+        for fill in deps.fills.load_all()
+        if fill.client_order_id in orders and fill.filled_shares > 0
+    }
 
 
 def _plan(run: _Run, as_of: date, equity: float) -> OrderPlan:

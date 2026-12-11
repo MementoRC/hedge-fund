@@ -13,6 +13,7 @@ from hedge_fund.domain.g100 import (
     EXCLUDED_INCEPTION,
     EXCLUDED_LATE,
     G100_TICKERS,
+    G100Report,
     G100Status,
     G100Tracking,
     TrackingExcluded,
@@ -20,7 +21,7 @@ from hedge_fund.domain.g100 import (
 from hedge_fund.engine.allocation.backtest import simulate
 from hedge_fund.engine.allocation.g100_tracking import G100_PAPER, nav_points
 from hedge_fund.ports.data import DataProviderError
-from hedge_fund.services.g100_cycle import TRACKING_UNAVAILABLE
+from hedge_fund.services.g100_cycle import TRACKING_UNAVAILABLE, G100RefusedError
 from tests.cycle_world import Clock
 from tests.g100_world import APRIL_30, APRIL_EVENING, APRIL_FILL, MARCH_31, MARCH_EVENING, G100World
 
@@ -112,6 +113,56 @@ def test_a_tracking_excluded_run_is_left_out_and_cannot_set_inception(world: G10
 
     assert april.tracking == TrackingExcluded(EXCLUDED_INCEPTION, APRIL_30, 100_000.0)
     assert MARCH_31 not in nav_points(world.reports())
+
+
+def _fill_at_offsets(
+    world: G100World, march: G100Report, legs: int | None = None
+) -> dict[str, float]:
+    """Fill the first ``legs`` March orders (all by default) at distinct offsets from ref price;
+    the expected slippage per filled order id."""
+    expected: dict[str, float] = {}
+    for index, leg in enumerate(march.orders[:legs]):
+        offset = 0.001 * (index + 1)
+        ref = leg.request.order.ref_price
+        cid = leg.request.client_order_id
+        world.alpaca.fill(cid, ref * (1 + offset), APRIL_FILL)
+        expected[cid] = offset
+    return expected
+
+
+def test_slippage_survives_a_dry_run_that_settled_the_fills_first(world: G100World) -> None:
+    march = world.run()
+    expected = _fill_at_offsets(world, march)
+    world.run(APRIL_EVENING, dry_run=True)  # settles and saves March's fills
+    world.answer(False)
+
+    april = world.run(APRIL_EVENING + timedelta(minutes=5))
+
+    tracking = april.tracking
+    assert isinstance(tracking, G100Tracking)
+    assert set(tracking.slippage) == {leg.request.client_order_id for leg in march.orders}
+    assert tracking.slippage == pytest.approx(expected)
+    assert tracking.mean_slippage == pytest.approx(sum(expected.values()) / len(expected))
+
+
+def test_a_rerun_after_a_pending_refusal_reports_slippage_for_every_fill(
+    world: G100World,
+) -> None:
+    march = world.run()
+    expected = _fill_at_offsets(world, march, legs=len(march.orders) - 1)
+    with pytest.raises(G100RefusedError, match="still pending"):
+        world.run(APRIL_EVENING)  # settles all but the last, then refuses
+    last = march.orders[-1].request
+    world.alpaca.fill(last.client_order_id, last.order.ref_price * 1.5, APRIL_FILL)
+    expected[last.client_order_id] = 0.5
+    world.answer(False)
+
+    april = world.run(APRIL_EVENING + timedelta(minutes=5))
+
+    tracking = april.tracking
+    assert isinstance(tracking, G100Tracking)
+    assert tracking.slippage == pytest.approx(expected)
+    assert len(tracking.slippage) == len(march.orders)
 
 
 def test_inception_needs_an_accepted_or_duplicate_leg(world: G100World) -> None:

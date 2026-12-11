@@ -10,7 +10,8 @@ left out); REJECTED, DEFERRED, SKIPPED and not-sent legs of other runs need no f
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
+from datetime import date
 
 from hedge_fund.domain.execution import OrderRequest, SubmitStatus
 from hedge_fund.domain.g100 import G100Report, G100Status
@@ -58,6 +59,21 @@ def counts_as_submitted(report: G100Report) -> bool:
         return True
     sent = report.execution_interrupted or any(leg.status in _SENT for leg in report.orders)
     return report.status in _FAILED and sent
+
+
+def previous_cycle_orders(reports: Sequence[G100Report], as_of: date) -> dict[str, SubmittedOrder]:
+    """The orders of the latest cycle before ``as_of`` that counts as submitted; empty if none."""
+    earlier = [
+        report.as_of
+        for report in reports
+        if report.as_of is not None and report.as_of < as_of and counts_as_submitted(report)
+    ]
+    previous = max(earlier, default=None)
+    return {
+        cid: order
+        for cid, order in g100_submitted_orders(reports).items()
+        if order.cycle_as_of == previous
+    }
 
 
 def _needs_fill(report: G100Report) -> list[tuple[OrderRequest, bool]]:

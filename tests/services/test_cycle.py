@@ -21,9 +21,11 @@ from hedge_fund.domain.execution import SubmitStatus
 from hedge_fund.domain.ledger import Fill, FillStatus, OrderState, OrderStatus, Split
 from hedge_fund.domain.macro import MACRO_SERIES, RATE_SERIES, RISKOFF_SERIES
 from hedge_fund.domain.orders import Holding, OrderAction, OrderPlan
+from hedge_fund.domain.portfolio import Position, TargetPortfolio
 from hedge_fund.domain.research import Rating, ResearchResult, Verdict
 from hedge_fund.domain.risk import NavPoint
 from hedge_fund.domain.scores import ScoreResult
+from hedge_fund.domain.shortlist import Side
 from hedge_fund.engine.orders import OrderParams
 from hedge_fund.engine.portfolio.alpha import AlphaParams
 from hedge_fund.engine.portfolio.correlation import CorrelationParams
@@ -314,8 +316,10 @@ def test_a_terminal_latch_marks_the_flatten_report() -> None:
 
 
 def test_a_same_date_read_with_higher_equity_does_not_erase_a_terminal_trip() -> None:
-    dip = dataclasses.replace(  # 21% under yesterday's, read at 12:00 UTC; the cycle reads 1,000,000
-        _read(AS_OF, 790_000.0), observed_at=datetime(2026, 9, 30, 12, 0, tzinfo=UTC)
+    dip = (
+        dataclasses.replace(  # 21% under yesterday's, read at 12:00 UTC; the cycle reads 1,000,000
+            _read(AS_OF, 790_000.0), observed_at=datetime(2026, 9, 30, 12, 0, tzinfo=UTC)
+        )
     )
     store = InMemorySnapshotStore([_read(AS_OF - timedelta(days=1), 1_000_000.0), dip])
     report = _run(World(snapshot_store=store))
@@ -1372,6 +1376,83 @@ def test_an_unpreparable_plan_records_no_ids(monkeypatch: pytest.MonkeyPatch) ->
         _run(world)
     [report] = world.report_store.saved
     assert (report.execution_interrupted, report.planned_client_order_ids) == (True, ())
+
+
+def _flip_book() -> TargetPortfolio:
+    """Tech and Health each long one name and short another: every sector nets to zero."""
+    positions = tuple(
+        Position(
+            ticker=ticker,
+            sector=sector,
+            side=Side.LONG if weight > 0 else Side.SHORT,
+            weight=weight,
+            alpha=0.0,
+            beta=0.0,
+        )
+        for ticker, sector, weight in (
+            ("T0", "Tech", 0.06),
+            ("T1", "Tech", -0.06),
+            ("H0", "Health", 0.05),
+            ("H1", "Health", -0.05),
+        )
+    )
+    return TargetPortfolio(
+        as_of=AS_OF,
+        positions=positions,
+        excluded={},
+        gross=0.22,
+        net=0.0,
+        beta=0.0,
+        expected_vol=0.0,
+    )
+
+
+def _flip_world(monkeypatch: pytest.MonkeyPatch, holdings: tuple[Holding, ...]) -> World:
+    monkeypatch.setattr(cycle, "build_portfolio", lambda *args, **kwargs: _flip_book())
+    limits = dataclasses.replace(LOOSE_LIMITS, sector_net=0.04)
+    params = _params(fit_to_limits=False, limits=limits)
+    return World(params=params, broker=ScriptedBroker(holdings=holdings))
+
+
+def test_a_book_with_no_flip_is_approved_on_the_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    world = _flip_world(monkeypatch, ())
+    report = _run(world)
+    assert report.outcome is CycleOutcome.SUBMITTED
+    assert report.verdict is not None
+    assert report.verdict.approved
+
+
+def test_two_flips_whose_deferral_leaves_a_sector_net_above_the_cap_are_vetoed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # T1 and H1 are held long and targeted short: their open legs are deferred, so the book
+    # that results holds only T0 (+0.06 Tech) and H0 (+0.05 Health), over the 0.04 cap.
+    world = _flip_world(monkeypatch, (Holding(ticker="H1", shares=100), Holding("T1", 100)))
+    report = _run(world)
+    assert report.outcome is CycleOutcome.BLOCKED
+    assert report.verdict is not None
+    assert not report.verdict.approved
+    assert {"sector_net:Health", "sector_net:Tech"} <= {v.check for v in report.verdict.violations}
+    assert report.plan is not None
+    assert (report.plan.orders, report.plan.blocked) == ((), "veto")
+    assert world.broker.submitted == []
+
+
+def test_a_vetoed_target_is_not_assessed_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[TargetPortfolio] = []
+    real = cycle.assess_portfolio
+
+    def spy(target: TargetPortfolio, *args: Any, **kwargs: Any) -> Any:
+        calls.append(target)
+        return real(target, *args, **kwargs)
+
+    monkeypatch.setattr(cycle, "assess_portfolio", spy)
+    world = _flip_world(monkeypatch, (Holding(ticker="T1", shares=100),))
+    world.params = _params(
+        fit_to_limits=False, limits=dataclasses.replace(LOOSE_LIMITS, gross=0.1)
+    )  # the target itself breaks the gross limit
+    assert _run(world).outcome is CycleOutcome.BLOCKED
+    assert len(calls) == 1
 
 
 def test_a_failing_gate_is_an_approval_error() -> None:

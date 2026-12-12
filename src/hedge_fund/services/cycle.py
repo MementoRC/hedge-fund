@@ -41,6 +41,7 @@ from hedge_fund.engine.execution import (
     prepare_submission,
     session_opened,
 )
+from hedge_fund.engine.execution.resulting import resulting_book
 from hedge_fund.engine.factors.macro import macro_series_problem
 from hedge_fund.engine.factors.score import score
 from hedge_fund.engine.ledger.deadline import fill_deadline
@@ -431,6 +432,26 @@ def _plan(
     plan = generate_orders(
         target, verdict, current.holdings, sizing, current.equity, params=params.orders
     )
+    resulting = resulting_book(target, plan)
+    if resulting is not target:
+        # deferred flip open legs leave their names flat: the veto must hold on that book too
+        run.stage = "risk"
+        after = assess_portfolio(
+            resulting,
+            snapshot,
+            benchmark,
+            nav=nav,
+            latch=latch,
+            limits=params.limits,
+            breakers=params.breakers,
+            risk=params.risk,
+        )
+        if not after.approved:
+            verdict = run.verdict = after
+            run.stage = "orders"
+            plan = generate_orders(
+                target, verdict, current.holdings, sizing, current.equity, params=params.orders
+            )
     run.plan = plan
     return verdict, plan
 

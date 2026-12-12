@@ -13,6 +13,7 @@ from hedge_fund.domain.cycle import CycleReport
 from hedge_fund.domain.ledger import ReportLoad
 
 RUNS_DIR = "runs"
+INTENT_SUFFIX = ".intent.json"
 
 
 class JsonCycleReportStore:
@@ -28,15 +29,33 @@ class JsonCycleReportStore:
 
     def save(self, report: CycleReport) -> None:
         """Write atomically; FileExistsError, writing nothing, if the name is taken."""
+        self._write(self._path(report, ".json"), report, "a report for a run")
+
+    def save_intent(self, report: CycleReport) -> None:
+        """Write ``<stem>.intent.json`` atomically (same checks as ``save``).
+
+        FileExistsError, writing nothing, if the final report name is taken too: that run's
+        own report could never be saved and ``load_all`` would drop this intent.
+        """
+        final = self._path(report, ".json")
+        if final.exists():
+            raise FileExistsError(f"{final}: a report for a run started in this second exists")
+        self._write(self._path(report, INTENT_SUFFIX), report, "an intent for a run")
+
+    def discard_intent(self, report: CycleReport) -> None:
+        """Remove the intent; a missing file is fine."""
+        self._path(report, INTENT_SUFFIX).unlink(missing_ok=True)
+
+    def _path(self, report: CycleReport, suffix: str) -> Path:
         stamp = report.started_at.astimezone(UTC).strftime("%H%M%S")
-        path = self._dir / f"{report.as_of.isoformat()}_{stamp}.json"
+        return self._dir / f"{report.as_of.isoformat()}_{stamp}{suffix}"
+
+    def _write(self, path: Path, report: CycleReport, what: str) -> None:
         body = json.dumps(jsonable(report), indent=2, allow_nan=False)
         try:
             atomic_create(path, lambda tmp: tmp.write_text(body, encoding="utf-8"))
         except FileExistsError as exc:
-            raise FileExistsError(
-                f"{path}: a report for a run started in this second exists"
-            ) from exc
+            raise FileExistsError(f"{path}: {what} started in this second exists") from exc
 
     def load_all(self) -> ReportLoad:
         """Decode every ``runs/*.json`` (temp files end in ``.tmp`` and never match).
@@ -47,6 +66,11 @@ class JsonCycleReportStore:
         reports: list[CycleReport] = []
         unreadable: dict[str, str] = {}
         for path in sorted(self._dir.glob("*.json")):
+            if (
+                path.name.endswith(INTENT_SUFFIX)
+                and path.with_name(path.name.removesuffix(INTENT_SUFFIX) + ".json").exists()
+            ):
+                continue  # the run's own report exists: the intent is redundant
             try:
                 reports.append(decode_report(json.loads(path.read_text(encoding="utf-8"))))
             except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:

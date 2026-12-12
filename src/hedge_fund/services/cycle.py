@@ -8,7 +8,7 @@ ERROR / INTERRUPTED report naming the failed stage, then re-raises.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 
 import pandas as pd
@@ -192,6 +192,7 @@ class _Run:
     spend: Spend | None = None
     risk_fit: RiskFit | None = None
     terminal: bool = False
+    intent: CycleReport | None = None  # saved before the first order is sent
 
     def report(self, outcome: CycleOutcome, error: BaseException | None) -> CycleReport:
         """The report so far; ``failed_stage`` and ``error`` only when ``error`` is set."""
@@ -280,13 +281,27 @@ def _run_and_save(
             error.add_note(
                 f"the cycle report could not be saved: {type(save_error).__name__}: {save_error}"
             )
+        else:
+            _discard_intent(deps, run)
         raise
     report = run.report(outcome, None)
     try:
         deps.report_store.save(report)
     except Exception as save_error:
         raise ReportSaveError(report) from save_error
+    _discard_intent(deps, run)
     return report
+
+
+def _discard_intent(deps: CycleDeps, run: _Run) -> None:
+    """Best effort: the run's own report is saved, so its intent is redundant. A failed
+    unlink leaves a stale intent that ``load_all`` drops because the final report exists."""
+    if run.intent is None:
+        return
+    try:
+        deps.report_store.discard_intent(run.intent)
+    except OSError:
+        return
 
 
 def _cycle(
@@ -495,12 +510,26 @@ def _flatten_or_cool_down(
 
 
 def _execute(deps: CycleDeps, run: _Run, plan: OrderPlan) -> ExecutionReport:
-    """``execute_plan`` into ``run.execution``; if it raises, the run records the plan's ids."""
+    """The intent report, then ``execute_plan`` into ``run.execution``.
+
+    The intent (INTERRUPTED, every planned id as sent-unacknowledged) is saved before the
+    first order goes out, so a hard kill or a failed final save still leaves a record the
+    next cycle's open-orders check and settle see; if it cannot be saved nothing is sent.
+    If ``execute_plan`` raises, the run records the plan's ids in its own report.
+    """
+    ids = _planned_ids(plan)
+    intent = replace(
+        run.report(CycleOutcome.INTERRUPTED, None),
+        execution_interrupted=True,
+        planned_client_order_ids=ids,
+    )
+    deps.report_store.save_intent(intent)
+    run.intent = intent
     try:
         execution = execute_plan(plan, deps.broker)
     except BaseException:
         run.execution_interrupted = True
-        run.planned_client_order_ids = _planned_ids(plan)
+        run.planned_client_order_ids = ids
         raise
     run.execution = execution
     return execution

@@ -1583,6 +1583,120 @@ def test_a_plan_that_would_submit_nothing_is_not_checked(
     assert world.broker.looked_up == []
 
 
+# --- the intent record written before the first order is sent -------------------------------
+
+
+def _prior_held_ids() -> list[str]:
+    """The ids of a cycle for PRIOR_AS_OF over a book holding HELD (from one dry run)."""
+    dry = _run(
+        World(broker=ScriptedBroker(holdings=HELD)),
+        options=DRY,
+        as_of=PRIOR_AS_OF,
+        today=AS_OF,
+        now=Clock(PRIOR_AT),
+    )
+    return _ids(dry.plan)
+
+
+def _killed_after_the_first_post() -> tuple[World, list[str]]:
+    """A prior cycle whose process dies after its first post: the report store then refuses
+    every ``save``, so only the intent can have been written."""
+    ids = _prior_held_ids()
+    world = World(broker=ScriptedBroker({ids[1]: KeyboardInterrupt()}, holdings=HELD))
+    world.report_store.fail = OSError("the process is dead")
+    with pytest.raises(KeyboardInterrupt):
+        _run(world, as_of=PRIOR_AS_OF, today=AS_OF, now=Clock(PRIOR_AT))
+    assert world.report_store.saved == []
+    assert world.broker.submitted == ids[:2]
+    world.report_store.fail = None
+    world.broker.submitted.clear()
+    world.gate = ScriptedApprovalGate([True])
+    return world, ids
+
+
+def test_a_hard_kill_after_the_first_post_leaves_an_intent_the_next_cycle_refuses_on() -> None:
+    world, ids = _killed_after_the_first_post()
+    [intent] = world.report_store.intents
+    assert intent.planned_client_order_ids == tuple(ids)
+    assert (intent.outcome, intent.execution_interrupted) == (CycleOutcome.INTERRUPTED, True)
+    _open_at_broker(world, ids[:1])
+    message = str(_refused(world))
+    assert message.startswith(f"{len(ids)} order(s) from an earlier cycle are still open")
+    assert ids[0] in message
+    assert sorted(world.broker.looked_up) == sorted(ids)
+
+
+def test_a_hard_kill_intent_blocks_the_breaker_flatten_too() -> None:
+    world, ids = _killed_after_the_first_post()
+    _open_at_broker(world, ids[:1])
+    world.broker.holdings = LONG_SHORT
+    flatten = _latched(report_store=world.report_store, broker=world.broker)
+    assert _run(flatten, now=Clock(MORNING)).outcome is CycleOutcome.HALTED_COOLDOWN
+    assert flatten.broker.submitted == []
+
+
+def test_a_failing_intent_save_sends_nothing() -> None:
+    world = World(broker=ScriptedBroker(holdings=HELD))
+    world.report_store.intent_fail = OSError("disk full")
+    with pytest.raises(OSError, match="disk full"):
+        _run(world)
+    assert world.broker.submitted == []
+    [report] = world.report_store.saved
+    assert (report.outcome, report.failed_stage) == (CycleOutcome.ERROR, "execution")
+    assert world.report_store.intents == []
+
+
+def test_the_final_report_replaces_the_intent() -> None:
+    world = World(broker=ScriptedBroker(holdings=HELD))
+    report = _run(world)
+    assert report.outcome is CycleOutcome.SUBMITTED
+    assert world.report_store.intents == []
+    assert world.report_store.load_all().reports == (report,)
+
+
+def test_the_error_report_replaces_the_intent() -> None:
+    ids = _held_ids()
+    world = World(broker=ScriptedBroker({ids[0]: RuntimeError("down")}, holdings=HELD))
+    with pytest.raises(RuntimeError, match="down"):
+        _run(world)
+    assert world.report_store.intents == []
+    assert len(world.report_store.saved) == 1
+
+
+def test_a_failed_discard_leaves_a_stale_intent_the_final_report_hides() -> None:
+    world = World(broker=ScriptedBroker(holdings=HELD))
+    world.report_store.discard_fail = OSError("busy")
+    report = _run(world)
+    assert len(world.report_store.intents) == 1
+    assert world.report_store.load_all().reports == (report,)
+
+
+def test_a_final_report_that_cannot_be_saved_keeps_the_intent_for_the_next_cycle() -> None:
+    world = World(broker=ScriptedBroker(holdings=HELD))
+    world.report_store.fail = OSError("disk full")
+    with pytest.raises(ReportSaveError):
+        _run(world, as_of=PRIOR_AS_OF, today=AS_OF, now=Clock(PRIOR_AT))
+    ids = world.broker.submitted[:]
+    world.broker.submitted.clear()
+    assert len(world.report_store.intents) == 1
+    world.report_store.fail = None
+    world.gate = ScriptedApprovalGate([True])
+    _open_at_broker(world, ids)
+    assert str(_refused(world)).startswith(f"{len(ids)} order(s) from an earlier cycle")
+
+
+def test_an_intent_whose_ids_are_the_new_plans_own_keeps_the_duplicate_path() -> None:
+    world = World(broker=ScriptedBroker(holdings=HELD))
+    world.report_store.fail = OSError("disk full")
+    with pytest.raises(ReportSaveError):
+        _run(world)
+    world.report_store.fail = None
+    world.broker.submitted.clear()
+    world.gate = ScriptedApprovalGate([True])
+    assert _run(world, now=Clock(EVENING + timedelta(minutes=5))).outcome is CycleOutcome.SUBMITTED
+    assert world.broker.submitted == list(_held_ids())
+
+
 # --- submission predicates: what the raising checks test, without raising ------------------
 
 

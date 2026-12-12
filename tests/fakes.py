@@ -358,6 +358,10 @@ class InMemoryReportStore:
     FileExistsError, keeping the first, for a report whose ``as_of`` and ``started_at``
     second were already saved. ``load_all`` returns the saved reports sorted by
     ``started_at`` and ``unreadable`` (a plain attribute).
+
+    Intents (``save_intent`` / ``discard_intent``) live in ``intents``; ``load_all`` adds an
+    intent only while its final report is absent. ``intent_fail`` / ``discard_fail`` make
+    those calls raise.
     """
 
     def __init__(
@@ -365,7 +369,23 @@ class InMemoryReportStore:
     ) -> None:
         self.saved = list(reports)
         self.fail = fail
+        self.intents: list[CycleReport] = []
+        self.intent_fail: Exception | None = None
+        self.discard_fail: Exception | None = None
         self.unreadable: dict[str, str] = {}
+
+    def save_intent(self, report: CycleReport) -> None:
+        if self.intent_fail is not None:
+            raise self.intent_fail
+        name = self._name(report)
+        if any(self._name(other) == name for other in (*self.saved, *self.intents)):
+            raise FileExistsError(f"{name}: a report or intent for a cycle started in this second")
+        self.intents.append(report)
+
+    def discard_intent(self, report: CycleReport) -> None:
+        if self.discard_fail is not None:
+            raise self.discard_fail
+        self.intents[:] = [i for i in self.intents if self._name(i) != self._name(report)]
 
     def save(self, report: CycleReport) -> None:
         if self.fail is not None:
@@ -381,7 +401,9 @@ class InMemoryReportStore:
         return f"{report.as_of.isoformat()}_{stamp}"
 
     def load_all(self) -> ReportLoad:
-        reports = tuple(sorted(self.saved, key=lambda report: report.started_at))
+        final = {self._name(report) for report in self.saved}
+        stale = [i for i in self.intents if self._name(i) not in final]
+        reports = tuple(sorted([*self.saved, *stale], key=lambda report: report.started_at))
         return ReportLoad(reports=reports, unreadable=dict(self.unreadable))
 
 

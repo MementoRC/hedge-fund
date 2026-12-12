@@ -479,7 +479,10 @@ def _flatten_or_cool_down(
         return CycleOutcome.DRY_RUN
     if _open_orders(deps, run, plan, now):
         return CycleOutcome.HALTED_COOLDOWN
-    # _open_orders moves the stage; a failed leg reports "flatten"
+    # prices and lookups took time: the window may have closed since the first check
+    if _window_closed(run, options, now) is not None:
+        return CycleOutcome.HALTED_COOLDOWN
+    # _open_orders and _window_closed move the stage; a failed leg reports "flatten"
     run.stage = "flatten"
     execution = _execute(deps, run, plan)
     failed = [result for result in execution.results if result.status in _FLATTEN_FAILED]

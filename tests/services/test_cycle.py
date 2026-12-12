@@ -454,6 +454,16 @@ def test_a_closed_window_holds_the_flatten_for_the_next_cycle() -> None:
     assert world.prices.closes_calls == []
 
 
+def test_a_window_that_closes_during_the_flatten_prep_holds_the_flatten() -> None:
+    world = _latched()
+    # the first window check (call 3) passes; the re-check before _execute sees the session
+    report = _run(world, now=Clock(EVENING, EVENING, EVENING, SESSION))
+    assert report.outcome is CycleOutcome.HALTED_COOLDOWN
+    assert (report.failed_stage, report.error, report.execution) == (None, None, None)
+    assert report.plan is not None  # prices were fetched and the plan built before the re-check
+    assert world.broker.submitted == []
+
+
 def test_a_closed_window_defers_the_flatten_even_without_a_held_price() -> None:
     world = _latched(prices=FakeProvider(_stale("T0", "2026-09-16"), SECTORS))
     report = _run(world, now=Clock(EVENING, EVENING, SESSION))

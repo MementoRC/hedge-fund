@@ -209,8 +209,9 @@ class AlpacaPaperBroker:
     def _resolve_422(self, request: OrderRequest, reason: str) -> SubmitResult:
         """Alpaca does not document its duplicate-id response, so look the id up.
 
-        Found and live or filled -> DUPLICATE. Found but canceled, expired or rejected ->
-        REJECTED (the id is used up and nothing is live; 6d reconciles). 404 -> REJECTED with
+        Found and live or filled -> DUPLICATE. Found but canceled, expired or rejected with
+        nothing filled -> REJECTED (the id is used up and nothing is live; 6d reconciles); with
+        shares filled -> DUPLICATE, so settle reconciles the fill. 404 -> REJECTED with
         the 422's ``reason``. Any other status or a malformed order raises BrokerError.
         """
         what = f"GET {LOOKUP_PATH}"
@@ -221,8 +222,10 @@ class AlpacaPaperBroker:
             return _result(request, SubmitStatus.REJECTED, reason=reason)
         if status != 200:
             raise BrokerError(f"{what}: HTTP {status}")
-        order_id, order_status = _existing_order(_json(response, what), client_order_id, what)
-        if order_status in _DEAD_STATUSES:
+        order_id, order_status, filled = _existing_order(
+            _json(response, what), client_order_id, what
+        )
+        if order_status in _DEAD_STATUSES and filled == 0:
             return _result(request, SubmitStatus.REJECTED, reason=f"existing order {order_status}")
         return _result(request, SubmitStatus.DUPLICATE, broker_order_id=order_id)
 
@@ -335,14 +338,17 @@ def _order_id(body: Any, what: str) -> str:
     return order_id
 
 
-def _existing_order(body: Any, client_order_id: str, what: str) -> tuple[str, str]:
-    """(id, status) of the looked-up order, which must carry ``client_order_id``."""
+def _existing_order(body: Any, client_order_id: str, what: str) -> tuple[str, str, Decimal]:
+    """(id, status, filled_qty) of the looked-up order, which must carry ``client_order_id``.
+
+    ``filled_qty`` defaults to 0 when absent; a present one must be a finite, non-negative count.
+    """
     if not isinstance(body, dict) or body.get("client_order_id") != client_order_id:
         raise BrokerError(f"{what}: response is not the order {client_order_id!r}")
     order_id, status = body.get("id"), body.get("status")
     if not isinstance(order_id, str) or not order_id or not isinstance(status, str):
         raise BrokerError(f"{what}: order {client_order_id!r} lacks an id or a status")
-    return order_id, status
+    return order_id, status, _filled_qty(body.get("filled_qty", "0"), what)
 
 
 def _order_status(body: Any, client_order_id: str) -> OrderStatus:

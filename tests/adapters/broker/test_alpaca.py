@@ -506,6 +506,31 @@ def test_422_with_a_dead_order_is_rejected(status: str) -> None:
     )
 
 
+@pytest.mark.parametrize("status", ["canceled", "expired"])
+def test_422_with_a_dead_order_that_partly_filled_is_duplicate(status: str) -> None:
+    get = FakeGet(FakeResponse(200, _existing(status=status, filled_qty="5")))
+    post = FakePost(FakeResponse(422, NOT_UNIQUE))
+    assert _broker(get, post).submit(REQUEST) == _result(
+        SubmitStatus.DUPLICATE, broker_order_id="ord-9"
+    )
+
+
+def test_422_with_a_dead_order_and_zero_filled_qty_is_rejected() -> None:
+    get = FakeGet(FakeResponse(200, _existing(status="canceled", filled_qty="0")))
+    post = FakePost(FakeResponse(422, NOT_UNIQUE))
+    assert _broker(get, post).submit(REQUEST) == _result(
+        SubmitStatus.REJECTED, reason="existing order canceled"
+    )
+
+
+@pytest.mark.parametrize("filled", ["many", "-1", "NaN", 5])
+def test_422_lookup_with_a_malformed_filled_qty_raises(filled: Any) -> None:
+    get = FakeGet(FakeResponse(200, _existing(status="canceled", filled_qty=filled)))
+    post = FakePost(FakeResponse(422, NOT_UNIQUE))
+    with pytest.raises(BrokerError, match="filled_qty"):
+        _broker(get, post).submit(REQUEST)
+
+
 @pytest.mark.parametrize(
     ("payload", "reason"),
     [

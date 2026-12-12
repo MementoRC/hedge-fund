@@ -74,6 +74,8 @@ class AlpacaPaperBroker:
 
     Keys come from the arguments or APCA_API_KEY_ID / APCA_API_SECRET_KEY and are sent as
     the APCA-API-KEY-ID / APCA-API-SECRET-KEY headers. Every failure raises BrokerError.
+    Redirects are never followed (the keys and the order body would go to the new host), so
+    a 3xx answer is an unexpected status and raises BrokerError.
     """
 
     def __init__(
@@ -155,7 +157,11 @@ class AlpacaPaperBroker:
         response = self._call(
             what,
             lambda: self._post(
-                BASE_URL + ORDERS_PATH, headers=self._headers, json=body, timeout=REQUEST_TIMEOUT
+                BASE_URL + ORDERS_PATH,
+                headers=self._headers,
+                json=body,
+                timeout=REQUEST_TIMEOUT,
+                allow_redirects=False,
             ),
         )
         status = response.status_code
@@ -231,7 +237,11 @@ class AlpacaPaperBroker:
         return self._call(
             f"GET {path}",
             lambda: self._get(
-                BASE_URL + path, headers=self._headers, params=params, timeout=REQUEST_TIMEOUT
+                BASE_URL + path,
+                headers=self._headers,
+                params=params,
+                timeout=REQUEST_TIMEOUT,
+                allow_redirects=False,
             ),
         )
 

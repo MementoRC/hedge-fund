@@ -44,7 +44,7 @@ def atomic_create(path: Path, write: Callable[[Path], Any]) -> None:
 
 def _write_tmp(path: Path, write: Callable[[Path], Any]) -> Path:
     """Run write(tmp) on a fresh temp file beside `path` and fsync it; no temp left on failure."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _make_parents(path.parent)
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     os.close(fd)
     tmp = Path(name)
@@ -55,6 +55,19 @@ def _write_tmp(path: Path, write: Callable[[Path], Any]) -> Path:
         tmp.unlink(missing_ok=True)
         raise
     return tmp
+
+
+def _make_parents(directory: Path) -> None:
+    """``mkdir -p`` that also fsyncs the parent of every directory it created.
+
+    Each new directory is an entry in its parent; syncing only the target directory would let
+    a power loss drop the chain above it.
+    """
+    missing = [directory, *directory.parents]
+    created = [path for path in missing if not path.exists()]
+    directory.mkdir(parents=True, exist_ok=True)
+    for path in created:
+        _fsync(path.parent)
 
 
 def _fsync(path: Path) -> None:

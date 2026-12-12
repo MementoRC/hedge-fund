@@ -163,9 +163,7 @@ def test_arguments_take_precedence_over_env(monkeypatch: pytest.MonkeyPatch) -> 
 def test_account_request_and_equity() -> None:
     get = FakeGet(FakeResponse(200, EQUITY))
     assert _broker(get).account() == Account(equity=1000.5)
-    assert get.calls == [
-        (f"{BASE_URL}/v2/account", {**GET_KWARGS, "params": None})
-    ]
+    assert get.calls == [(f"{BASE_URL}/v2/account", {**GET_KWARGS, "params": None})]
 
 
 @pytest.mark.parametrize(
@@ -293,9 +291,7 @@ def _holdings(payload: Any) -> tuple[Holding, ...]:
 def test_positions_request() -> None:
     get = FakeGet(FakeResponse(200, []))
     assert _broker(get).positions() == ()
-    assert get.calls == [
-        (f"{BASE_URL}/v2/positions", {**GET_KWARGS, "params": None})
-    ]
+    assert get.calls == [(f"{BASE_URL}/v2/positions", {**GET_KWARGS, "params": None})]
 
 
 def test_positions_are_signed_by_side_and_sorted() -> None:
@@ -492,9 +488,7 @@ def test_422_with_a_live_or_filled_order_is_duplicate(status: str) -> None:
     assert _broker(get, post).submit(REQUEST) == _result(
         SubmitStatus.DUPLICATE, broker_order_id="ord-9"
     )
-    assert get.calls == [
-        (LOOKUP_URL, {**GET_KWARGS, "params": {"client_order_id": CID}})
-    ]
+    assert get.calls == [(LOOKUP_URL, {**GET_KWARGS, "params": {"client_order_id": CID}})]
 
 
 @pytest.mark.parametrize("status", ["canceled", "expired", "rejected"])
@@ -723,9 +717,7 @@ def test_order_status_looks_the_id_up_and_parses_a_filled_order() -> None:
         filled_at=OPEN,
         broker_state="filled",
     )
-    assert get.calls == [
-        (LOOKUP_URL, {**GET_KWARGS, "params": {"client_order_id": SCID}})
-    ]
+    assert get.calls == [(LOOKUP_URL, {**GET_KWARGS, "params": {"client_order_id": SCID}})]
     assert post.calls == []
 
 

@@ -74,6 +74,7 @@ from hedge_fund.ports.broker import Broker, OrderDataError
 from hedge_fund.ports.cycle import CycleReportStore
 from hedge_fund.ports.data import DataProvider
 from hedge_fund.ports.fundamentals import FundamentalsProvider
+from hedge_fund.ports.ledger import FillStore
 from hedge_fund.ports.lock import CycleLock
 from hedge_fund.ports.macro import MacroProvider, MacroProviderError
 from hedge_fund.ports.research import Researcher, ResearchStore
@@ -164,6 +165,7 @@ class CycleDeps:
     price_table: PriceTable = field(default_factory=PriceTable)
     reset_store: BreakerResetStore | None = None
     cycle_lock: CycleLock | None = None
+    fills: FillStore | None = None  # settled orders (final) need no broker lookup
 
 
 @dataclass
@@ -581,10 +583,13 @@ def _open_orders(
 ) -> list[SubmittedOrder]:
     """Earlier cycles' orders still open at the broker, by client_order_id.
 
-    Looks up, at the broker, the ids of earlier non-dry-run reports whose fill deadline is
-    still ahead, leaving out this plan's own ids (a re-run of the same ``as_of`` keeps the
-    broker's DUPLICATE path). ``now`` is read only when such reports exist. An unreadable
-    report may hold a sent order, so any of them raises PendingOrdersError (fail closed).
+    Looks up, at the broker, every id of the earlier non-dry-run reports that has no recorded
+    fill (``deps.fills``), whatever its fill deadline (a market holiday can leave an opg order
+    pending past it), leaving out this plan's own ids (a re-run of the same ``as_of`` keeps
+    the broker's DUPLICATE path). The deadline only ends the wait on an unacknowledged id the
+    broker does not know (``is_open``). ``now`` is read only when such reports exist. An
+    unreadable report may hold a sent order, so any of them raises PendingOrdersError (fail
+    closed).
     """
     run.stage = "pending_orders"
     load = deps.report_store.load_all()
@@ -598,11 +603,15 @@ def _open_orders(
     if not reports:
         return []
     at = now()
-    live = [report for report in reports if fill_deadline(report.started_at) > at]
-    orders, _ = submitted_orders(live)
-    own = set(_planned_ids(plan))
+    orders, _ = submitted_orders(reports)
+    settled = (
+        set() if deps.fills is None else {fill.client_order_id for fill in deps.fills.load_all()}
+    )
+    skipped = set(_planned_ids(plan)) | settled
     return [
-        orders[cid] for cid in sorted(orders.keys() - own) if _is_open(deps.broker, orders[cid], at)
+        orders[cid]
+        for cid in sorted(orders.keys() - skipped)
+        if _is_open(deps.broker, orders[cid], at)
     ]
 
 

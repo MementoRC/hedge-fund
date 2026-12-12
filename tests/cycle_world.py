@@ -23,6 +23,7 @@ from tests.fakes import (
     FakeMacroProvider,
     FakeProvider,
     InMemoryBreakerResetStore,
+    InMemoryFillStore,
     InMemoryReportStore,
     InMemoryResearchStore,
     InMemorySnapshotStore,
@@ -112,6 +113,7 @@ class World:
     price_table: PriceTable = field(default_factory=PriceTable)
     params: CycleParams = CycleParams(limits=LOOSE_LIMITS)
     reset_store: InMemoryBreakerResetStore | None = None
+    fills: InMemoryFillStore | None = None
 
     @property
     def deps(self) -> CycleDeps:
@@ -129,4 +131,5 @@ class World:
             params=self.params,
             price_table=self.price_table,
             reset_store=self.reset_store,
+            fills=self.fills,
         )

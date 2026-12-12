@@ -18,7 +18,7 @@ from hedge_fund.domain.account import AccountSnapshot
 from hedge_fund.domain.approval import ApprovalStatus
 from hedge_fund.domain.cycle import CycleOptions, CycleOutcome, CycleReport
 from hedge_fund.domain.execution import SubmitStatus
-from hedge_fund.domain.ledger import OrderState, OrderStatus, Split
+from hedge_fund.domain.ledger import Fill, FillStatus, OrderState, OrderStatus, Split
 from hedge_fund.domain.macro import MACRO_SERIES, RATE_SERIES, RISKOFF_SERIES
 from hedge_fund.domain.orders import Holding, OrderAction, OrderPlan
 from hedge_fund.domain.research import Rating, ResearchResult, Verdict
@@ -69,6 +69,7 @@ from tests.fakes import (
     FakeMacroProvider,
     FakeProvider,
     InMemoryBreakerResetStore,
+    InMemoryFillStore,
     InMemoryReportStore,
     InMemorySnapshotStore,
     ScriptedApprovalGate,
@@ -1480,11 +1481,59 @@ def test_earlier_orders_that_are_final_do_not_block(state: OrderState) -> None:
     assert sorted(world.broker.looked_up) == sorted(ids)
 
 
-def test_an_earlier_report_past_its_fill_deadline_is_not_looked_up() -> None:
+def test_an_order_still_pending_after_its_fill_deadline_blocks_the_next_cycle() -> None:
+    world = World()
+    ids = _earlier_cycle(world)  # its nominal deadline is Wed 16:00 ET: a holiday can outlast it
+    _open_at_broker(world, ids)
+    message = str(_refused(world, now=EVENING))  # Wed 18:00 EDT
+    assert message.startswith("6 order(s) from an earlier cycle are still open")
+    assert sorted(world.broker.looked_up) == sorted(ids)
+
+
+def test_an_order_still_pending_after_its_fill_deadline_blocks_the_breaker_flatten() -> None:
     world = World()
     ids = _earlier_cycle(world)
     _open_at_broker(world, ids)
-    assert _run(world, now=Clock(EVENING)).outcome is CycleOutcome.SUBMITTED  # Wed 18:00 EDT
+    world.snapshot_store = _latched_store()
+    world.broker.holdings = LONG_SHORT
+    assert _run(world, now=Clock(EVENING)).outcome is CycleOutcome.HALTED_COOLDOWN
+    assert world.broker.submitted == []
+    assert sorted(world.broker.looked_up) == sorted(ids)
+
+
+def test_a_final_order_past_its_fill_deadline_is_looked_up_and_does_not_block() -> None:
+    world = World()
+    ids = _earlier_cycle(world)
+    _open_at_broker(world, ids, OrderState.FILLED)
+    assert _run(world, now=Clock(EVENING)).outcome is CycleOutcome.SUBMITTED
+    assert sorted(world.broker.looked_up) == sorted(ids)
+
+
+def test_an_order_with_a_recorded_fill_is_not_looked_up() -> None:
+    world = World()
+    ids = _earlier_cycle(world)
+    _open_at_broker(world, ids)
+    [report] = world.report_store.saved
+    assert report.execution is not None
+    world.fills = InMemoryFillStore(
+        [
+            Fill(
+                client_order_id=result.request.client_order_id,
+                broker_order_id=None,
+                cycle_as_of=PRIOR_AS_OF,
+                ticker=result.request.order.ticker,
+                action=result.request.order.action,
+                requested_shares=result.request.order.shares,
+                filled_shares=0,
+                avg_price=None,
+                filled_at=None,
+                status=FillStatus.NOT_SUBMITTED,
+                recorded_at=EVENING,
+            )
+            for result in report.execution.results
+        ]
+    )
+    assert _run(world, now=Clock(EVENING)).outcome is CycleOutcome.SUBMITTED
     assert world.broker.looked_up == []
 
 

@@ -258,6 +258,7 @@ def build_deps(root: Path, prices: Path) -> CycleDeps:
         price_table=price_table,
         reset_store=JsonBreakerResetStore(root),
         cycle_lock=FileCycleLock(root),
+        fills=JsonFillStore(root),
     )
 
 

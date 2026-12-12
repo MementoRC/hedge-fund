@@ -1,4 +1,4 @@
-"""Fold account snapshots into a NAV history and latch points: one per date, latest read wins.
+"""Fold account snapshots into a NAV history (latest read per date) and latch points (lowest).
 
 Pure: no I/O, no clock. ``services/account.py`` reads the snapshots from a SnapshotStore.
 """
@@ -23,20 +23,22 @@ def nav_history(snapshots: Iterable[AccountSnapshot], *, as_of: date) -> NavHist
     passes ``validate_nav``; it is ``()`` when nothing is dated on or before ``as_of``.
     """
     return tuple(
-        NavPoint(date=day, nav=read.equity) for day, read in _latest_reads(snapshots, as_of)
+        NavPoint(date=day, nav=reads[-1].equity) for day, reads in _reads(snapshots, as_of)
     )
 
 
 def latch_points(snapshots: Iterable[AccountSnapshot], *, as_of: date) -> tuple[LatchPoint, ...]:
     """One ``LatchPoint(date, equity, is_flat)`` per snapshot date on or before ``as_of``.
 
-    The same fold as ``nav_history`` (same validation, winner and conflict rule), so its
-    dates and NAVs are ``nav_history``'s. ``is_flat`` is the winning read's: it holds no
-    position (``validate_snapshot`` already rejects a zero-share holding).
+    The same fold as ``nav_history`` (same validation, dates and conflict rule), but
+    conservative: the NAV is the LOWEST equity among the date's reads, so a later same-date
+    read with higher equity (a paper top-up) cannot erase a trip or a terminal drawdown the
+    replay would otherwise record. ``is_flat`` is the latest read's: it holds no position
+    (``validate_snapshot`` already rejects a zero-share holding).
     """
     return tuple(
-        LatchPoint(date=day, nav=read.equity, is_flat=not read.holdings)
-        for day, read in _latest_reads(snapshots, as_of)
+        LatchPoint(date=day, nav=min(read.equity for read in reads), is_flat=not reads[-1].holdings)
+        for day, reads in _reads(snapshots, as_of)
     )
 
 
@@ -55,10 +57,10 @@ def since_reset(
     return tuple(snapshot for snapshot in kept if snapshot.as_of >= reset)
 
 
-def _latest_reads(
+def _reads(
     snapshots: Iterable[AccountSnapshot], as_of: date
-) -> list[tuple[date, AccountSnapshot]]:
-    """(date, the read with the greatest ``observed_at``) per date on or before ``as_of``."""
+) -> list[tuple[date, list[AccountSnapshot]]]:
+    """(date, its reads by ascending ``observed_at``) per date on or before ``as_of``."""
     by_date: dict[date, dict[datetime, AccountSnapshot]] = {}
     for snapshot in snapshots:
         validate_snapshot(snapshot)
@@ -71,4 +73,7 @@ def _latest_reads(
                 f"two different snapshots for {snapshot.as_of} observed at "
                 f"{snapshot.observed_at.isoformat()}"
             )
-    return [(day, reads[max(reads)]) for day, reads in sorted(by_date.items())]
+    return [
+        (day, [reads[observed] for observed in sorted(reads)])
+        for day, reads in sorted(by_date.items())
+    ]

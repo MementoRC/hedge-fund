@@ -9,8 +9,9 @@ import pytest
 
 from hedge_fund.domain.account import AccountSnapshot
 from hedge_fund.domain.orders import Holding
-from hedge_fund.domain.risk import LatchPoint, NavPoint
+from hedge_fund.domain.risk import LatchPoint, LatchStatus, NavPoint
 from hedge_fund.engine.account.history import latch_points, nav_history
+from hedge_fund.engine.risk.breakers import drawdown_latch
 
 AS_OF = date(2026, 10, 23)
 EASTERN = timezone(timedelta(hours=-4))
@@ -146,7 +147,7 @@ def test_a_date_whose_last_read_holds_a_position_is_not_flat() -> None:
     assert latch_points(reads, as_of=AS_OF) == (LatchPoint(date=AS_OF, nav=98.0, is_flat=False),)
 
 
-def test_latch_points_dates_and_navs_are_nav_historys() -> None:
+def test_latch_points_dates_are_nav_historys_and_navs_never_above_it() -> None:
     snapshots = [
         _snap(_day(-3), 13, 100.0),
         _snap(_day(-2), 13, 97.0, holdings=HELD),
@@ -155,9 +156,30 @@ def test_latch_points_dates_and_navs_are_nav_historys() -> None:
         _snap(_day(1), 13, 50.0),  # after as_of: dropped by both
     ]
     points = latch_points(snapshots, as_of=AS_OF)
-    assert [(p.date, p.nav) for p in points] == [
-        (p.date, p.nav) for p in nav_history(snapshots, as_of=AS_OF)
+    history = nav_history(snapshots, as_of=AS_OF)
+    assert [p.date for p in points] == [p.date for p in history]
+    assert [p.nav for p in points] == [100.0, 96.0, 103.0]  # the lowest read of each date
+    assert all(p.nav <= h.nav for p, h in zip(points, history, strict=True))
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["oldest-first", "newest-first"])
+def test_a_higher_same_date_read_does_not_lift_the_latch_point(reverse: bool) -> None:
+    reads = [_snap(AS_OF, 12, 100.0), _snap(AS_OF, 14, 105.0)]  # a paper top-up after the dip
+    snapshots = list(reversed(reads)) if reverse else reads
+    assert latch_points(snapshots, as_of=AS_OF) == (
+        LatchPoint(date=AS_OF, nav=100.0, is_flat=True),
+    )
+    assert nav_history(snapshots, as_of=AS_OF) == (NavPoint(date=AS_OF, nav=105.0),)
+
+
+def test_a_terminal_latch_survives_a_higher_same_date_read() -> None:
+    snapshots = [
+        _snap(_day(-1), 13, 1000.0, holdings=HELD),
+        _snap(AS_OF, 13, 800.0, holdings=HELD),  # 20% under the high: terminal
+        _snap(AS_OF, 15, 1000.0, holdings=HELD),  # a top-up the same date
     ]
+    latch = drawdown_latch(latch_points(snapshots, as_of=AS_OF))
+    assert (latch.status, latch.terminal, latch.trip_date) == (LatchStatus.LATCHED, True, AS_OF)
 
 
 def test_latch_points_share_nav_historys_conflict_and_validation_rules() -> None:

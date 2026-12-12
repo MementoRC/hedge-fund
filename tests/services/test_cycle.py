@@ -313,6 +313,16 @@ def test_a_terminal_latch_marks_the_flatten_report() -> None:
     assert report.terminal is True
 
 
+def test_a_same_date_read_with_higher_equity_does_not_erase_a_terminal_trip() -> None:
+    dip = dataclasses.replace(  # 21% under yesterday's, read at 12:00 UTC; the cycle reads 1,000,000
+        _read(AS_OF, 790_000.0), observed_at=datetime(2026, 9, 30, 12, 0, tzinfo=UTC)
+    )
+    store = InMemorySnapshotStore([_read(AS_OF - timedelta(days=1), 1_000_000.0), dip])
+    report = _run(World(snapshot_store=store))
+    assert report.outcome is CycleOutcome.HALTED_COOLDOWN
+    assert report.terminal is True
+
+
 def test_an_ordinary_cooldown_is_not_marked_terminal() -> None:
     reads = [_read(AS_OF - timedelta(days=2), 1_090_000.0), _read(AS_OF - timedelta(1), EQUITY)]
     report = _run(World(snapshot_store=InMemorySnapshotStore(reads)))

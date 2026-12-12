@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import AbstractContextManager
 from typing import Protocol
 
@@ -18,3 +19,7 @@ class CycleLock(Protocol):
 
         Raises CycleLockedError at once when it is already held.
         """
+
+
+AccountLock = Callable[[str], CycleLock]
+"""A lock for one broker account id: every data root on that account shares it."""

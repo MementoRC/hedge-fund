@@ -21,3 +21,12 @@ class AccountSnapshot:
     observed_at: datetime
     equity: float
     holdings: tuple[Holding, ...]
+
+
+@dataclass(frozen=True)
+class Adoption:
+    """A human's ``--adopt-account``: this data root takes over a broker account that already
+    holds positions or open orders it has no history of. ``adopted_at`` is tz-aware."""
+
+    account_id: str
+    adopted_at: datetime

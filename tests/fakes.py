@@ -8,7 +8,7 @@ from typing import Any
 
 import pandas as pd
 
-from hedge_fund.domain.account import AccountSnapshot
+from hedge_fund.domain.account import AccountSnapshot, Adoption
 from hedge_fund.domain.attribution import AttributionReport
 from hedge_fund.domain.cost import ModelUsage
 from hedge_fund.domain.cycle import CycleReport
@@ -218,7 +218,11 @@ class ScriptedBroker:
         account_error: Exception | None = None,
         positions_error: Exception | None = None,
         orders: Mapping[str, OrderStatus | BaseException] | None = None,
+        account_id: str | None = None,
+        open_order_count: int = 0,
     ) -> None:
+        self.account_id = account_id
+        self.open_orders = open_order_count
         self.script = dict(script or {})
         for outcome in self.script.values():
             if isinstance(outcome, SubmitStatus) and outcome not in BROKER_STATUSES:
@@ -237,7 +241,10 @@ class ScriptedBroker:
     def account(self) -> Account:
         if self.account_error is not None:
             raise self.account_error
-        return Account(equity=self.equity)
+        return Account(equity=self.equity, account_id=self.account_id)
+
+    def open_order_count(self) -> int:
+        return self.open_orders
 
     def positions(self) -> tuple[Holding, ...]:
         if self.positions_error is not None:
@@ -405,6 +412,22 @@ class InMemoryReportStore:
         stale = [i for i in self.intents if self._name(i) not in final]
         reports = tuple(sorted([*self.saved, *stale], key=lambda report: report.started_at))
         return ReportLoad(reports=reports, unreadable=dict(self.unreadable))
+
+
+class InMemoryAdoptionStore:
+    """AdoptionStore keeping markers in ``saved`` by account id; a second ``save`` for one
+    account raises FileExistsError, keeping the first."""
+
+    def __init__(self) -> None:
+        self.saved: dict[str, Adoption] = {}
+
+    def load(self, account_id: str) -> Adoption | None:
+        return self.saved.get(account_id)
+
+    def save(self, adoption: Adoption) -> None:
+        if adoption.account_id in self.saved:
+            raise FileExistsError(adoption.account_id)
+        self.saved[adoption.account_id] = adoption
 
 
 class InMemoryFillStore:

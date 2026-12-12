@@ -24,6 +24,9 @@ class CycleOptions:
 
     ``budget`` (USD) caps this cycle's planned research spend: K, then N, are cut before any
     LLM call (7c). None researches the whole shortlist ``k`` times.
+
+    ``adopt_account`` (``--adopt-account``) lets a data root with no history take over a broker
+    account that already holds positions or open orders; it is never implied.
     """
 
     dry_run: bool = False
@@ -32,6 +35,7 @@ class CycleOptions:
     max_workers: int = 4
     any_time: bool = False
     budget: float | None = None
+    adopt_account: bool = False
 
 
 class CycleOutcome(StrEnum):

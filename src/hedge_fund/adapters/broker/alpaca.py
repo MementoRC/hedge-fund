@@ -114,7 +114,24 @@ class AlpacaPaperBroker:
             raise BrokerError(f"{what}: equity {equity!r} is not a number") from exc
         if not math.isfinite(value):
             raise BrokerError(f"{what}: equity {equity!r} is not finite")
-        return Account(equity=value)
+        account_id = body.get("id")
+        return Account(
+            equity=value,
+            account_id=account_id if isinstance(account_id, str) and account_id else None,
+        )
+
+    def open_order_count(self) -> int:
+        """How many orders are open (Alpaca's ``status=open``, up to 500); BrokerError when
+        the body is not an array."""
+        response = self._get_response(
+            ORDERS_PATH, {"status": "open", "limit": "500", "nested": "false"}
+        )
+        if response.status_code != 200:
+            raise BrokerError(f"GET {ORDERS_PATH}: HTTP {response.status_code}")
+        body = _json(response, f"GET {ORDERS_PATH}")
+        if not isinstance(body, list):
+            raise BrokerError(f"GET {ORDERS_PATH}: body is not an array")
+        return len(body)
 
     def positions(self) -> tuple[Holding, ...]:
         """Signed whole-share holdings sorted by ticker, one per ticker, none with zero shares.

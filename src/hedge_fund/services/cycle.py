@@ -8,12 +8,13 @@ ERROR / INTERRUPTED report naming the failed stage, then re-raises.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 
 import pandas as pd
 
-from hedge_fund.domain.account import AccountSnapshot
+from hedge_fund.domain.account import AccountSnapshot, Adoption
 from hedge_fund.domain.approval import ApprovalDecision, ApprovalStatus
 from hedge_fund.domain.cost import BudgetPlan, PriceTable, Spend
 from hedge_fund.domain.cycle import CycleOptions, CycleOutcome, CycleReport
@@ -69,6 +70,7 @@ from hedge_fund.engine.risk.breakers import (
 from hedge_fund.engine.risk.limits import DEFAULT_LIMITS, RiskLimits
 from hedge_fund.engine.shortlist.select import DEFAULT_SHORTLIST, ShortlistParams, shortlist
 from hedge_fund.ports.account import SnapshotStore
+from hedge_fund.ports.adoption import AdoptionStore
 from hedge_fund.ports.approval import ApprovalGate
 from hedge_fund.ports.breaker import BreakerResetStore
 from hedge_fund.ports.broker import Broker, OrderDataError
@@ -76,7 +78,7 @@ from hedge_fund.ports.cycle import CycleReportStore
 from hedge_fund.ports.data import DataProvider
 from hedge_fund.ports.fundamentals import FundamentalsProvider
 from hedge_fund.ports.ledger import FillStore
-from hedge_fund.ports.lock import CycleLock
+from hedge_fund.ports.lock import AccountLock, CycleLock
 from hedge_fund.ports.macro import MacroProvider, MacroProviderError
 from hedge_fund.ports.research import Researcher, ResearchStore
 from hedge_fund.services.account import read_snapshot
@@ -123,6 +125,10 @@ class PendingOrdersError(RuntimeError):
     """Outside dry-run, orders an earlier cycle submitted are still open at the broker."""
 
 
+class AdoptionRequiredError(RuntimeError):
+    """An empty data root meets a broker account that already holds positions or open orders."""
+
+
 class FlattenError(RuntimeError):
     """A breaker flatten leg came back REJECTED or ERROR; the next cycle retries the flatten."""
 
@@ -167,6 +173,8 @@ class CycleDeps:
     reset_store: BreakerResetStore | None = None
     cycle_lock: CycleLock | None = None
     fills: FillStore | None = None  # settled orders (final) need no broker lookup
+    account_lock: AccountLock | None = None  # per broker account, shared by every data root
+    adoption: AdoptionStore | None = None  # None: no guard against an empty root
 
 
 @dataclass
@@ -257,11 +265,78 @@ def run_cycle(
     Outside dry-run, with ``deps.cycle_lock`` set, the whole cycle (account read to
     submission) runs under that exclusive lock; while another live cycle holds it this one
     raises CycleLockedError at once: nothing is read, submitted or reported.
+
+    Outside dry-run, with ``deps.account_lock`` set, the cycle also holds the lock of the
+    broker's account (the lock lives outside the data root, so two roots on one account
+    exclude each other), and with ``deps.adoption`` set an empty root over an account that
+    holds positions or open orders raises AdoptionRequiredError unless ``options.adopt_account``
+    (see ``_check_adoption``); both happen before anything is read, submitted or reported.
     """
-    if options.dry_run or deps.cycle_lock is None:
+    if options.dry_run:
         return _run_and_save(deps, as_of=as_of, today=today, options=options, now=now, data=data)
-    with deps.cycle_lock.hold():
+    with ExitStack() as held:
+        if deps.cycle_lock is not None:
+            held.enter_context(deps.cycle_lock.hold())
+        _hold_account(deps, held, options=options, now=now)
         return _run_and_save(deps, as_of=as_of, today=today, options=options, now=now, data=data)
+
+
+def _hold_account(
+    deps: CycleDeps, held: ExitStack, *, options: CycleOptions, now: Callable[[], datetime]
+) -> None:
+    """The per-account lock (every data root on the account shares it), then the adoption guard.
+
+    Both are off while ``deps.account_lock`` / ``deps.adoption`` are None. The account id is
+    the broker's; one that is missing raises ValueError (nothing is read, sent or reported).
+    """
+    if deps.account_lock is None and deps.adoption is None:
+        return
+    account_id = deps.broker.account().account_id
+    if account_id is None:
+        raise ValueError("the broker's account endpoint reported no account id")
+    if deps.account_lock is not None:
+        held.enter_context(deps.account_lock(account_id).hold())
+    if deps.adoption is not None:
+        _check_adoption(deps, deps.adoption, account_id, options=options, now=now)
+
+
+def _check_adoption(
+    deps: CycleDeps,
+    store: AdoptionStore,
+    account_id: str,
+    *,
+    options: CycleOptions,
+    now: Callable[[], datetime],
+) -> None:
+    """Refuse an empty root over a busy account unless a human adopted it.
+
+    ``options.adopt_account`` records the marker (once; never overwritten) and lets the run
+    go on. Without it, a root with a marker, a snapshot, a live report or an unreadable report
+    goes on; an empty root over an account with positions or open orders raises
+    AdoptionRequiredError, before any snapshot or report is written (a refusal must not
+    create the history that would lift it). A flat account with no open orders is not refused.
+    """
+    marker = store.load(account_id)
+    if options.adopt_account and marker is None:
+        store.save(Adoption(account_id=account_id, adopted_at=now()))
+        return
+    if marker is not None or _root_has_history(deps):
+        return
+    positions, open_orders = len(deps.broker.positions()), deps.broker.open_order_count()
+    if positions or open_orders:
+        raise AdoptionRequiredError(
+            f"account {account_id} holds {positions} position(s) and {open_orders} open "
+            "order(s), but this root has no snapshot or report of it; if this root should take "
+            "the account over, rerun with --adopt-account"
+        )
+
+
+def _root_has_history(deps: CycleDeps) -> bool:
+    """A snapshot, a non-dry-run report or an unreadable report: the root has run live before."""
+    if deps.snapshot_store.snapshots():
+        return True
+    load = deps.report_store.load_all()
+    return bool(load.unreadable) or any(not report.dry_run for report in load.reports)
 
 
 def _run_and_save(

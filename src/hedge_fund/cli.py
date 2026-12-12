@@ -31,7 +31,8 @@ from typing import Annotated, NoReturn, cast
 import typer
 
 from hedge_fund.adapters.account import JsonBreakerResetStore, JsonSnapshotStore
-from hedge_fund.adapters.account.file_lock import FileCycleLock
+from hedge_fund.adapters.account.file_lock import FileCycleLock, account_lock
+from hedge_fund.adapters.account.json_adoption import JsonAdoptionStore
 from hedge_fund.adapters.approval import ConsoleApprovalGate
 from hedge_fund.adapters.approval.auto import AutoApprovalGate
 from hedge_fund.adapters.approval.console import stdin_is_interactive
@@ -149,6 +150,7 @@ from hedge_fund.services.backtest_coverage import store_coverage
 from hedge_fund.services.backtest_reflag import reflag
 from hedge_fund.services.backtest_snapshot import SnapshotSources, build_frozen_data
 from hedge_fund.services.cycle import (
+    AdoptionRequiredError,
     CycleDeps,
     CycleParams,
     PendingOrdersError,
@@ -234,8 +236,26 @@ def clock() -> datetime:
     return datetime.now(UTC)
 
 
+STATE_DIR_ENV = "HEDGE_FUND_STATE_DIR"
+
+
+def state_dir() -> Path:
+    """The per-user state directory, outside every data root: ``$HEDGE_FUND_STATE_DIR``, else
+    ``$XDG_STATE_HOME/hedge-fund``, else ``~/.local/state/hedge-fund``. The per-account cycle
+    locks live in its ``locks`` directory."""
+    injected = os.environ.get(STATE_DIR_ENV)
+    if injected:
+        return Path(injected)
+    xdg = os.environ.get("XDG_STATE_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".local" / "state"
+    return base / "hedge-fund"
+
+
 def build_deps(root: Path, prices: Path) -> CycleDeps:
     """The real adapters, with every file under ``root``, and the LLM price table at ``prices``.
+
+    The one thing outside ``root`` is the per-account cycle lock (``state_dir()/locks``), so two
+    roots on one Alpaca paper account exclude each other; the adoption marker is under ``root``.
 
     The broker and the fundamentals provider are built first, so missing credentials
     (BrokerError, FundamentalsProviderError) fail before anything is read; a malformed price
@@ -259,6 +279,8 @@ def build_deps(root: Path, prices: Path) -> CycleDeps:
         reset_store=JsonBreakerResetStore(root),
         cycle_lock=FileCycleLock(root),
         fills=JsonFillStore(root),
+        account_lock=account_lock(state_dir() / "locks"),
+        adoption=JsonAdoptionStore(root),
     )
 
 
@@ -426,13 +448,23 @@ def cycle(
         Path | None,
         typer.Option("--prices", help="LLM price table (TOML). Default: <root>/prices.toml."),
     ] = None,
+    adopt_account: Annotated[
+        bool,
+        typer.Option(
+            "--adopt-account",
+            help="Let this empty root take over an Alpaca account that already holds positions "
+            "or open orders (recorded under <root>/adoption). Never implied.",
+        ),
+    ] = False,
     root: Annotated[Path, typer.Option("--root", help="Data root.")] = Path("data"),
 ) -> None:
     """Run one paper-trading cycle, from data to execution, and save its report.
 
     Refuses (exit 1) while orders from an earlier cycle are still open at the broker; run
     `settle` or wait for the open first. A dry run does not check. Also refuses (exit 1)
-    while another live cycle is running; a dry run takes no lock.
+    while another live cycle is running on the same Alpaca account, from any --root; a dry
+    run takes no lock. A root with no snapshot or report is refused (exit 1) while the
+    account holds positions or open orders, unless --adopt-account is given.
     """
     min_valid = CycleParams().conviction.min_valid
     if k < min_valid:
@@ -444,7 +476,12 @@ def cycle(
         _fail(f"cannot start the cycle: {exc}", exc)
     today = clock().astimezone(MARKET_TZ).date()
     options = CycleOptions(
-        dry_run=dry_run, fresh_research=fresh_research, k=k, any_time=any_time, budget=budget
+        dry_run=dry_run,
+        fresh_research=fresh_research,
+        k=k,
+        any_time=any_time,
+        budget=budget,
+        adopt_account=adopt_account,
     )
     day = today if as_of is None else as_of.date()
     try:
@@ -455,7 +492,7 @@ def cycle(
         raise typer.Exit(max(_exit_code(exc.report), 1)) from exc
     except SubmissionWindowError as exc:
         _fail(f"{exc}; --any-time overrides this check", exc)
-    except (PendingOrdersError, CycleLockedError) as exc:
+    except (PendingOrdersError, CycleLockedError, AdoptionRequiredError) as exc:
         _fail(str(exc), exc)
     except KeyboardInterrupt as exc:
         _fail(f"interrupted; the partial report is under {runs}", exc)

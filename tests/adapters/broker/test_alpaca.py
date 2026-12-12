@@ -166,6 +166,46 @@ def test_account_request_and_equity() -> None:
     assert get.calls == [(f"{BASE_URL}/v2/account", {**GET_KWARGS, "params": None})]
 
 
+def test_account_carries_the_endpoints_account_id() -> None:
+    get = FakeGet(FakeResponse(200, {**EQUITY, "id": "904837e3-3b76-47ec-b432-046db621571b"}))
+    assert _broker(get).account() == Account(
+        equity=1000.5, account_id="904837e3-3b76-47ec-b432-046db621571b"
+    )
+
+
+@pytest.mark.parametrize("body_id", [None, 7, ""])
+def test_a_missing_or_unusable_account_id_is_none(body_id: Any) -> None:
+    get = FakeGet(FakeResponse(200, {**EQUITY, "id": body_id}))
+    assert _broker(get).account().account_id is None
+
+
+def test_open_order_count_asks_for_open_orders_and_counts_them() -> None:
+    get = FakeGet(FakeResponse(200, [{"id": "1"}, {"id": "2"}]))
+    assert _broker(get).open_order_count() == 2
+    assert get.calls == [
+        (
+            f"{BASE_URL}/v2/orders",
+            {**GET_KWARGS, "params": {"status": "open", "limit": "500", "nested": "false"}},
+        )
+    ]
+
+
+def test_no_open_orders_counts_zero() -> None:
+    assert _broker(FakeGet(FakeResponse(200, []))).open_order_count() == 0
+
+
+@pytest.mark.parametrize("payload", [{"orders": []}, "[]", None])
+def test_open_order_count_rejects_a_body_that_is_not_an_array(payload: Any) -> None:
+    with pytest.raises(BrokerError, match=r"GET /v2/orders: body is not an array"):
+        _broker(FakeGet(FakeResponse(200, payload))).open_order_count()
+
+
+@pytest.mark.parametrize("status", [400, 401, 404])
+def test_open_order_count_non_200_raises(status: int) -> None:
+    with pytest.raises(BrokerError, match=f"GET /v2/orders: HTTP {status}"):
+        _broker(FakeGet(FakeResponse(status, {}))).open_order_count()
+
+
 @pytest.mark.parametrize(
     "payload",
     [

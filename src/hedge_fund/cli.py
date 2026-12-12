@@ -3,12 +3,15 @@
 the book's P&L (Layer 7b) and ``hedge-fund verify`` scores the stored research ratings
 against what followed (Layer 7d). ``hedge-fund backtest snapshot`` freezes point-in-time
 data for the offline backtest and ``hedge-fund backtest run`` replays it (Layer 8).
-``hedge-fund demo build`` writes the synthetic demo world (a frozen store and a backtest run over it).
+``hedge-fund demo build`` writes the synthetic demo world (a frozen store and a backtest run
+over it).
 ``hedge-fund site build`` renders a demo or backtest root into the site's generated result pages.
+``hedge-fund g100-cycle`` runs one month of the G100 paper book in its own Alpaca paper account.
 
 This is the only composition root: ``build_deps``, ``build_settle_deps``,
 ``build_attribute_deps``, ``build_verify_deps``, ``build_snapshot_sources``,
-``build_backtest_deps`` (simulated broker only) and ``hedge-fund demo build`` build the adapters
+``build_backtest_deps`` (simulated broker only), ``build_g100_deps`` and
+``hedge-fund demo build`` build the adapters
 and ``clock`` is the only clock read.
 Tests replace them. Paper trading only.
 """
@@ -31,6 +34,7 @@ from hedge_fund.adapters.account import JsonBreakerResetStore, JsonSnapshotStore
 from hedge_fund.adapters.account.file_lock import FileCycleLock
 from hedge_fund.adapters.approval import ConsoleApprovalGate
 from hedge_fund.adapters.approval.auto import AutoApprovalGate
+from hedge_fund.adapters.approval.console import stdin_is_interactive
 from hedge_fund.adapters.attribution import JsonAttributionReportStore
 from hedge_fund.adapters.attribution.json_report import ATTRIBUTIONS_DIR
 from hedge_fund.adapters.backtest.coverage_report import save_coverage_report
@@ -40,6 +44,7 @@ from hedge_fund.adapters.backtest.report import (
     save_backtest_report,
 )
 from hedge_fund.adapters.broker import AlpacaPaperBroker
+from hedge_fund.adapters.broker.alpaca import KEY_ID_ENV
 from hedge_fund.adapters.broker.simulated import SimulatedBroker, SimulationError
 from hedge_fund.adapters.cost import PRICES_FILE, load_prices
 from hedge_fund.adapters.cycle import JsonCycleReportStore
@@ -74,6 +79,8 @@ from hedge_fund.adapters.demo_marker import (
     read_demo_marker,
     write_demo_marker,
 )
+from hedge_fund.adapters.g100 import JsonG100ReportStore
+from hedge_fund.adapters.g100.json_reports import G100_RUNS_DIR, holds_stock_reports
 from hedge_fund.adapters.ledger import (
     JsonFillStore,
     JsonOpeningBalance,
@@ -105,6 +112,14 @@ from hedge_fund.domain.cost import BudgetPlan, Spend
 from hedge_fund.domain.cycle import CycleOptions, CycleOutcome, CycleReport
 from hedge_fund.domain.demo import DemoMarker
 from hedge_fund.domain.execution import SubmitStatus
+from hedge_fund.domain.g100 import (
+    G100_KEY_ID_ENV,
+    G100_SECRET_KEY_ENV,
+    G100Report,
+    G100Status,
+    G100Tracking,
+    TrackingExcluded,
+)
 from hedge_fund.domain.ledger import Fill, MarkedLot, SettlementReport, SettleOutcome
 from hedge_fund.domain.research import ResearchResult
 from hedge_fund.domain.risk import RiskVerdict
@@ -141,6 +156,15 @@ from hedge_fund.services.cycle import (
     SubmissionWindowError,
     run_cycle,
 )
+from hedge_fund.services.g100_cycle import (
+    G100Deps,
+    G100Keys,
+    G100Options,
+    G100RefusedError,
+    G100ReportSaveError,
+    plan_summary,
+    run_g100_cycle,
+)
 from hedge_fund.services.settle import SettleDeps, SettlementSaveError, run_settle
 from hedge_fund.services.static_mix import StaticMixReport, run_static_mix
 from hedge_fund.services.verify import VerificationSaveError, VerifyDeps, run_verify
@@ -156,6 +180,7 @@ DEFAULT_DEMO_ROOT = Path("data", "demo")
 DEFAULT_SITE_OUT = Path("website", "docs", "generated")
 DEFAULT_STATIC_MIX_ROOT = Path("data")
 HOLDOUT_RESULTS = Path("results", "static-mix-holdout.json")  # under <project>/data: runs once
+DEFAULT_G100_ROOT = Path("data", "g100")
 _FAILED_LEGS = frozenset({SubmitStatus.ERROR, SubmitStatus.REJECTED})
 _SETTLE_EXIT: Mapping[SettleOutcome, int] = {
     SettleOutcome.CLEAN: 0,
@@ -172,6 +197,14 @@ _VERIFY_EXIT: Mapping[VerifyOutcome, int] = {
     VerifyOutcome.GAPS: 2,
     VerifyOutcome.FAILED: 1,
 }
+_G100_EXIT: Mapping[G100Status, int] = {
+    G100Status.SUBMITTED: 0,
+    G100Status.NO_TRADES: 0,
+    G100Status.DECLINED: 0,
+    G100Status.DRY_RUN: 0,
+    G100Status.VETOED: 2,
+}
+_APCA_ENV_PREFIXES = ("G100_APCA_", "APCA_")
 _OVER_BUDGET: Mapping[bool | None, str] = {None: "n/a", True: "yes", False: "no"}
 _HALT_VERDICTS: Mapping[CycleOutcome, str] = {  # one label per member of HALT_OUTCOMES
     CycleOutcome.HALTED_PREFLIGHT: "halted, preflight",
@@ -281,6 +314,39 @@ def build_verify_deps(root: Path) -> VerifyDeps:
 def build_etf_bars(cache_dir: Path) -> EtfBarsProvider:
     """yfinance ETF bars (``auto_adjust``) behind the on-disk cache at ``cache_dir``."""
     return CachingEtfBars(YFinanceEtfBars(), cache_dir)
+
+
+def build_g100_deps(root: Path) -> G100Deps:
+    """The real adapters for ``g100-cycle``, with every file under ``root``.
+
+    The keys are read here from G100_APCA_API_KEY_ID / G100_APCA_API_SECRET_KEY, never from
+    the stock pair (APCA_API_KEY_ID is read only so the run can refuse the same account). The
+    broker is built by the run after its key check, always with non-None keys, so
+    AlpacaPaperBroker's APCA_* fallback is never reached. Bars are price-only (Alpaca paper
+    simulates no dividends): fresh for as_of and through ``<root>/cache/etf-raw`` for
+    tracking, each with its clock pinned to the given day.
+    """
+    return G100Deps(
+        keys=G100Keys(
+            key_id=os.environ.get(G100_KEY_ID_ENV),
+            secret_key=os.environ.get(G100_SECRET_KEY_ENV),
+            stock_key_id=os.environ.get(KEY_ID_ENV),
+        ),
+        make_broker=lambda key_id, secret_key: AlpacaPaperBroker(key_id, secret_key),
+        fresh_bars=lambda today: YFinanceEtfBars(clock=lambda: today, auto_adjust=False),
+        cached_bars=lambda today: CachingEtfBars(
+            YFinanceEtfBars(clock=lambda: today, auto_adjust=False),
+            root / "cache" / "etf-raw",
+            clock=lambda: today,
+        ),
+        now=clock,
+        gate=ConsoleApprovalGate(),
+        is_interactive=stdin_is_interactive,
+        lock=FileCycleLock(root),
+        reports=JsonG100ReportStore(root),
+        fills=JsonFillStore(root),
+        snapshots=JsonSnapshotStore(root),
+    )
 
 
 def build_backtest_deps(
@@ -755,6 +821,121 @@ def static_mix(
     except Exception as exc:
         _fail(f"{type(exc).__name__}: {exc}", exc)
     typer.echo(_static_mix_summary(report, target))
+
+
+@app.command("g100-cycle")
+def g100_cycle(
+    as_of: Annotated[
+        datetime | None,
+        typer.Option(
+            "--as-of", formats=["%Y-%m-%d"], help="Dry runs only: a month's last bar date."
+        ),
+    ] = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Plan, guard and summarise; no orders, no snapshot (settle still records fills).",
+        ),
+    ] = False,
+    any_time: Annotated[
+        bool, typer.Option("--any-time", help="Dry runs only: skip the G100 window check.")
+    ] = False,
+    late: Annotated[
+        bool, typer.Option("--late", help="Submit although as_of is more than 3 weekdays old.")
+    ] = False,
+    root: Annotated[
+        Path, typer.Option("--root", help="G100 book root; never the stock cycle's.")
+    ] = DEFAULT_G100_ROOT,
+) -> None:
+    """Run one month of the G100 paper book (SPY/TLT/GLD/SHY at 25%) in its own paper account.
+
+    Run on a weekday at or after 19:00 ET or before 09:25 ET; orders are market-on-open and
+    need console approval. Exit 0 submitted / no-trades / declined / dry-run, 1 on an error
+    or a refusal, 2 on a guard veto.
+    """
+    # A relative root is anchored to the project, as static-mix does, so the stock root
+    # (DEFAULT_STATIC_MIX_ROOT under the project) is recognised from any cwd.
+    try:
+        root = root if root.is_absolute() else _project_root() / root
+        stock_root = _project_root() / DEFAULT_STATIC_MIX_ROOT
+        is_stock_root = root.resolve() == stock_root.resolve() or holds_stock_reports(root)
+    except OSError as exc:
+        _fail(f"cannot inspect --root {root}: {type(exc).__name__}: {exc}", exc)
+    if is_stock_root:
+        typer.echo(
+            f"error: --root {root} is the stock cycle's root or holds its reports; "
+            "use a separate G100 root",
+            err=True,
+        )
+        raise typer.Exit(1)
+    runs = root / G100_RUNS_DIR
+    options = G100Options(
+        dry_run=dry_run,
+        any_time=any_time,
+        late=late,
+        as_of=None if as_of is None else as_of.date(),
+    )
+    try:
+        report = run_g100_cycle(build_g100_deps(root), options)
+    except G100ReportSaveError as exc:
+        typer.echo(_g100_summary(exc.report, runs))
+        typer.echo(f"error: the G100 report was not saved: {exc.__cause__!r}", err=True)
+        raise typer.Exit(1) from exc
+    except G100RefusedError as exc:
+        _fail(f"{exc} [{exc.status.value}]; the report is under {runs}", exc)
+    except KeyboardInterrupt as exc:
+        _fail(f"interrupted; the partial report is under {runs}", exc)
+    except Exception as exc:
+        _fail(_redacted(f"{type(exc).__name__}: {exc}; the partial report is under {runs}"), exc)
+    typer.echo(_g100_summary(report, runs))
+    raise typer.Exit(_G100_EXIT.get(report.status, 1))
+
+
+def _redacted(text: str) -> str:
+    """``text`` with the value of every set ``G100_APCA_*`` / ``APCA_*`` variable masked."""
+    secrets = sorted(
+        {
+            value
+            for name, value in os.environ.items()
+            if name.startswith(_APCA_ENV_PREFIXES) and value
+        },
+        key=len,
+        reverse=True,
+    )
+    for value in secrets:
+        text = text.replace(value, "<redacted>")
+    return text
+
+
+def _g100_summary(report: G100Report, runs: Path) -> str:
+    """Status, as_of and delay, equity, the plan, every leg, any veto, tracking; the reports dir."""
+    lines = [
+        f"status: {report.status.value}",
+        f"as_of: {report.as_of} ({report.delay_weekdays} weekdays after it"
+        f"{', late' if report.late else ''})",
+        f"pre-trade equity: {report.pre_trade_equity}",
+    ]
+    if report.planned_orders is not None:
+        lines.append(plan_summary(report.planned_orders, report.pre_trade_equity or 0.0).rstrip())
+    lines += [
+        f"  {leg.request.client_order_id}: {'not sent' if leg.status is None else leg.status.value}"
+        for leg in report.orders
+    ]
+    lines += [f"  veto {violation.check}: {violation.detail}" for violation in report.violations]
+    lines += [f"tracking: {_tracking_text(report.tracking)}", f"reports: {runs}"]
+    return "\n".join(lines)
+
+
+def _tracking_text(tracking: G100Tracking | TrackingExcluded | None) -> str:
+    if isinstance(tracking, G100Tracking):
+        error = "n/a" if tracking.tracking_error is None else f"{tracking.tracking_error:.2%}"
+        return (
+            f"paper {tracking.paper_nav:,.2f} vs simulated {tracking.sim_nav:,.2f} "
+            f"({tracking.tracking_diff:+.2%}), tracking error {error}, "
+            f"cash {tracking.residual_cash_weight:.2%}"
+        )
+    return "none" if tracking is None else f"excluded ({tracking.reason})"
 
 
 def _project_root() -> Path:

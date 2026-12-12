@@ -1,0 +1,397 @@
+"""``hedge-fund g100-cycle``: wiring, the key and root refusals, the summary and the exit codes."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+from datetime import date
+from pathlib import Path
+
+import click
+import pytest
+from typer.testing import CliRunner, Result
+
+from hedge_fund import cli
+from hedge_fund.adapters.account import JsonSnapshotStore
+from hedge_fund.adapters.account.file_lock import FileCycleLock
+from hedge_fund.adapters.approval import ConsoleApprovalGate
+from hedge_fund.adapters.approval.console import stdin_is_interactive
+from hedge_fund.adapters.broker import AlpacaPaperBroker
+from hedge_fund.adapters.data.etf_cache import CachingEtfBars
+from hedge_fund.adapters.data.yfinance_etf import YFinanceEtfBars
+from hedge_fund.adapters.g100 import JsonG100ReportStore
+from hedge_fund.adapters.ledger import JsonFillStore
+from hedge_fund.domain.g100 import G100Status
+from hedge_fund.ports.data import DataProviderError
+from hedge_fund.services.g100_cycle import G100Keys
+from tests.cycle_world import Clock
+from tests.g100_factories import report as g100_report
+from tests.g100_world import (
+    APRIL_EVENING,
+    APRIL_MIDDAY,
+    MARCH_EVENING,
+    BrokenReportStore,
+    G100World,
+)
+
+runner = CliRunner()
+
+
+def _invoke(*args: str) -> Result:
+    return runner.invoke(cli.app, ["g100-cycle", *args])
+
+
+@pytest.fixture
+def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> G100World:
+    world = G100World(root=tmp_path / "g100", now=Clock(MARCH_EVENING))
+    monkeypatch.setattr(cli, "build_g100_deps", lambda root: world.deps())
+    return world
+
+
+def _at(world: G100World, *args: str) -> Result:
+    return _invoke(*args, "--root", str(world.root))
+
+
+# --- the command and its exit codes ------------------------------------------------------
+
+
+def test_g100_cycle_is_a_named_subcommand() -> None:
+    assert "g100-cycle" in runner.invoke(cli.app, ["--help"]).output
+    help_text = click.unstyle(_invoke("--help").output)
+    for flag in ("--as-of", "--dry-run", "--any-time", "--late", "--root"):
+        assert flag in help_text
+
+
+def test_a_dry_run_prints_the_plan_and_exits_0(world: G100World) -> None:
+    world.now = Clock(APRIL_MIDDAY)
+
+    result = _at(world, "--dry-run", "--any-time")
+
+    assert result.exit_code == 0
+    assert "status: dry-run" in result.output
+    assert "G100 rebalance for as_of 2025-03-31" in result.output
+    assert "tracking: excluded" in result.output
+    assert f"reports: {world.root / 'runs'}" in result.output
+
+
+def test_a_submitted_run_lists_every_leg_and_exits_0(world: G100World) -> None:
+    result = _at(world)
+
+    assert result.exit_code == 0
+    assert "status: submitted" in result.output
+    assert result.output.count(": accepted") == 4
+
+
+def test_a_declined_run_exits_0(world: G100World) -> None:
+    world.answer(False)
+
+    result = _at(world)
+
+    assert result.exit_code == 0
+    assert "status: declined" in result.output
+
+
+def test_a_veto_exits_2_with_the_violations(world: G100World) -> None:
+    world.alpaca.positions = {"QQQ": 5}
+
+    result = _at(world)
+
+    assert result.exit_code == 2
+    assert "veto ticker:QQQ" in result.output
+
+
+@pytest.mark.parametrize(
+    ("setup", "messages"),
+    [
+        pytest.param(
+            lambda w: setattr(w, "now", Clock(APRIL_MIDDAY)),
+            ("outside the G100 window", "[error]"),
+            id="window",
+        ),
+        pytest.param(
+            lambda w: setattr(w, "interactive", False),
+            ("no interactive terminal", "[no-tty]"),
+            id="no-tty",
+        ),
+    ],
+)
+def test_a_refusal_exits_1(world: G100World, setup, messages: tuple[str, str]) -> None:
+    setup(world)
+
+    result = _at(world)
+
+    assert result.exit_code == 1
+    assert all(message in result.stderr for message in messages)
+    assert f"the report is under {world.root / 'runs'}" in result.stderr
+
+
+@pytest.mark.parametrize("flag", [["--any-time"], ["--as-of", "2025-02-28"]])
+def test_dry_run_only_flags_without_dry_run_exit_1(world: G100World, flag: list[str]) -> None:
+    result = _at(world, *flag)
+
+    assert result.exit_code == 1
+    assert "allowed only with --dry-run" in result.stderr
+
+
+def test_an_interrupt_exits_1(world: G100World) -> None:
+    world.alpaca.post_error = KeyboardInterrupt()
+
+    result = _at(world)
+
+    assert result.exit_code == 1
+    assert "interrupted; the partial report is under" in result.stderr
+
+
+def test_any_other_exception_exits_1_with_its_type(world: G100World) -> None:
+    world.fresh_error = DataProviderError("down")
+
+    result = _at(world)
+
+    assert result.exit_code == 1
+    assert "DataProviderError: down; the partial report is under" in result.stderr
+
+
+def test_an_unsaved_report_still_prints_the_summary(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.now = Clock(APRIL_MIDDAY)
+    monkeypatch.setattr(
+        cli,
+        "build_g100_deps",
+        lambda root: dataclasses.replace(world.deps(), reports=BrokenReportStore()),
+    )
+
+    result = _at(world, "--dry-run", "--any-time")
+
+    assert result.exit_code == 1
+    assert "status: dry-run" in result.output
+    assert "the G100 report was not saved" in result.stderr
+
+
+_EXIT_0_OR_2 = {
+    G100Status.SUBMITTED: 0,
+    G100Status.NO_TRADES: 0,
+    G100Status.DECLINED: 0,
+    G100Status.DRY_RUN: 0,
+    G100Status.VETOED: 2,
+}
+
+
+@pytest.mark.parametrize("status", list(G100Status), ids=lambda status: status.value)
+def test_every_status_has_an_exit_code_and_an_unmapped_one_is_1(
+    world: G100World, monkeypatch: pytest.MonkeyPatch, status: G100Status
+) -> None:
+    monkeypatch.setattr(cli, "run_g100_cycle", lambda deps, options: g100_report(status=status))
+
+    result = _at(world)
+
+    assert result.exit_code == _EXIT_0_OR_2.get(status, 1)
+    assert f"status: {status.value}" in result.output
+
+
+def test_the_second_month_prints_the_tracking_line(world: G100World) -> None:
+    march = world.run()
+    world.fill_all(march)
+    for leg in march.orders:
+        world.alpaca.positions[leg.request.order.ticker] = leg.request.order.shares
+    world.answer(False)
+    world.now = Clock(APRIL_EVENING)
+
+    result = _at(world)
+
+    assert result.exit_code == 0
+    assert "status: declined" in result.output
+    assert "tracking: paper" in result.output
+    assert "tracking error n/a" in result.output
+
+
+# --- the root and the keys ---------------------------------------------------------------
+
+
+def test_the_stock_root_is_refused_from_any_cwd_before_anything_is_built(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)  # a relative --root is anchored to the project, not the cwd
+    built: list[Path] = []
+    monkeypatch.setattr(cli, "build_g100_deps", lambda root: built.append(root))
+
+    for root in ("data", "./data/../data", str(cli._project_root() / "data")):
+        result = _invoke("--root", root)
+        assert result.exit_code == 1
+        assert "is the stock cycle's root or holds its reports" in result.stderr
+
+    assert built == []
+
+
+def test_a_root_holding_the_stock_reports_is_refused(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    runs = tmp_path / "book" / "runs"
+    runs.mkdir(parents=True)
+    (runs / "2026-01-02_220000.json").write_text(
+        json.dumps({"outcome": "submitted"}), encoding="utf-8"
+    )
+    built: list[Path] = []
+    monkeypatch.setattr(cli, "build_g100_deps", lambda root: built.append(root))
+
+    result = _invoke("--root", str(tmp_path / "book"))
+
+    assert result.exit_code == 1
+    assert built == []
+    assert [path.name for path in runs.iterdir()] == ["2026-01-02_220000.json"]
+
+
+def test_the_stock_keys_are_never_used_for_the_g100_book(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Required (spec 6): APCA_* set, G100_* unset: refused without constructing the broker."""
+    monkeypatch.setenv("APCA_API_KEY_ID", "stock-key")
+    monkeypatch.setenv("APCA_API_SECRET_KEY", "stock-secret")
+    monkeypatch.delenv("G100_APCA_API_KEY_ID", raising=False)
+    monkeypatch.delenv("G100_APCA_API_SECRET_KEY", raising=False)
+    built: list[tuple] = []
+    monkeypatch.setattr(cli, "AlpacaPaperBroker", lambda *args, **kwargs: built.append(args))
+    monkeypatch.setattr(cli, "clock", Clock(MARCH_EVENING))
+
+    result = _invoke("--root", str(tmp_path))
+
+    assert result.exit_code == 1
+    assert "G100_APCA_API_KEY_ID" in result.stderr
+    assert built == []
+    [report] = JsonG100ReportStore(tmp_path).load_all()
+    assert (report.status, report.failed_stage) == (G100Status.ERROR, "keys")
+
+
+def test_the_stock_key_id_as_the_g100_key_is_refused(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("APCA_API_KEY_ID", "same-key")
+    monkeypatch.setenv("G100_APCA_API_KEY_ID", "same-key")
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "g100-secret")
+    built: list[tuple] = []
+    monkeypatch.setattr(cli, "AlpacaPaperBroker", lambda *args, **kwargs: built.append(args))
+    monkeypatch.setattr(cli, "clock", Clock(MARCH_EVENING))
+
+    result = _invoke("--root", str(tmp_path))
+
+    assert result.exit_code == 1
+    assert "equals the stock APCA_API_KEY_ID" in result.stderr
+    assert built == []
+
+
+def test_an_unreadable_root_exits_1_with_a_message(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def denied(root: Path) -> bool:
+        raise PermissionError("denied")
+
+    built: list[Path] = []
+    monkeypatch.setattr(cli, "holds_stock_reports", denied)
+    monkeypatch.setattr(cli, "build_g100_deps", lambda root: built.append(root))
+
+    result = _invoke("--root", str(tmp_path / "book"))
+
+    assert result.exit_code == 1
+    assert "cannot inspect --root" in result.stderr
+    assert "PermissionError: denied" in result.stderr
+    assert built == []
+
+
+# --- the keys never reach the terminal ----------------------------------------------------
+
+_KEYS = {
+    "G100_APCA_API_KEY_ID": "g100-key-7f3a91",
+    "G100_APCA_API_SECRET_KEY": "g100-secret-c41d08",
+    "APCA_API_KEY_ID": "stock-key-52be77",
+    "APCA_API_SECRET_KEY": "stock-secret-9a0e13",
+}
+
+
+def _leak(world: G100World) -> None:
+    world.fresh_error = DataProviderError("401 for " + " and ".join(_KEYS.values()))
+
+
+@pytest.fixture
+def keys(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    for name, value in _KEYS.items():
+        monkeypatch.setenv(name, value)
+    return _KEYS
+
+
+@pytest.mark.parametrize(
+    "setup",
+    [
+        pytest.param(lambda w: None, id="submitted"),
+        pytest.param(lambda w: setattr(w, "now", Clock(APRIL_MIDDAY)), id="window"),
+        pytest.param(lambda w: setattr(w, "interactive", False), id="no-tty"),
+        pytest.param(lambda w: setattr(w.alpaca, "positions", {"QQQ": 5}), id="veto"),
+        pytest.param(
+            lambda w: setattr(w.alpaca, "post_error", KeyboardInterrupt()), id="interrupt"
+        ),
+        pytest.param(_leak, id="exception-quoting-the-keys"),
+    ],
+)
+def test_the_key_values_never_reach_stdout_or_stderr(
+    world: G100World, keys: dict[str, str], setup
+) -> None:
+    setup(world)
+
+    result = _at(world)
+
+    for value in keys.values():
+        assert value not in result.stdout
+        assert value not in result.stderr
+
+
+def test_an_exception_quoting_a_key_is_redacted(world: G100World, keys: dict[str, str]) -> None:
+    _leak(world)
+
+    result = _at(world)
+
+    assert result.exit_code == 1
+    assert "DataProviderError: 401 for <redacted> and <redacted>" in result.stderr
+    assert result.stderr.count("<redacted>") == len(keys)
+
+
+def test_the_real_key_refusals_never_print_the_key_values(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, keys: dict[str, str]
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_KEY_ID", keys["APCA_API_KEY_ID"])  # the same account
+    monkeypatch.setattr(cli, "clock", Clock(MARCH_EVENING))
+
+    result = _invoke("--root", str(tmp_path))
+
+    assert result.exit_code == 1
+    assert "equals the stock APCA_API_KEY_ID" in result.stderr
+    for value in keys.values():
+        assert value not in result.stdout
+        assert value not in result.stderr
+
+
+def test_build_g100_deps_wires_the_real_adapters(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_KEY_ID", "g100-key")
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "g100-secret")
+    monkeypatch.setenv("APCA_API_KEY_ID", "stock-key")
+
+    deps = cli.build_g100_deps(tmp_path)
+
+    assert deps.keys == G100Keys("g100-key", "g100-secret", "stock-key")
+    assert isinstance(deps.make_broker("g100-key", "g100-secret"), AlpacaPaperBroker)
+    day = date(2025, 4, 1)
+    fresh = deps.fresh_bars(day)
+    assert isinstance(fresh, YFinanceEtfBars)
+    assert (fresh._auto_adjust, fresh._clock()) == (False, day)  # price-only, clock as_of + 1
+    cached = deps.cached_bars(day)
+    assert isinstance(cached, CachingEtfBars)
+    assert (cached._dir, cached._clock()) == (tmp_path / "cache" / "etf-raw", day)
+    assert (cached._inner._auto_adjust, cached._inner._clock()) == (False, day)
+    assert deps.now is cli.clock
+    assert isinstance(deps.gate, ConsoleApprovalGate)
+    assert deps.is_interactive is stdin_is_interactive
+    assert isinstance(deps.lock, FileCycleLock)
+    assert deps.lock.path == tmp_path / "cycle.lock"
+    assert isinstance(deps.reports, JsonG100ReportStore)
+    assert isinstance(deps.fills, JsonFillStore)
+    assert isinstance(deps.snapshots, JsonSnapshotStore)

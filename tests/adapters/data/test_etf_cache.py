@@ -6,7 +6,9 @@ from datetime import date
 from pathlib import Path
 
 import pandas as pd
+import pytest
 
+from hedge_fund.adapters.data import etf_cache
 from hedge_fund.adapters.data.etf_cache import CachingEtfBars
 from tests.etf_bars import FakeEtfBars, synthetic_bars
 
@@ -98,6 +100,28 @@ def test_parquet_files_missing_a_covered_ticker_are_a_miss(tmp_path):
     pd.testing.assert_frame_equal(
         bars.closes, DATA.closes.loc["2024-01-01":"2024-01-31", ["SPY", "SHY"]], check_freq=False
     )
+
+
+def test_a_refresh_interrupted_between_the_price_files_leaves_a_miss(tmp_path, monkeypatch):
+    fake = FakeEtfBars(DATA)
+    cache = _cache(fake, tmp_path)
+    cache.bars(["SPY"], date(2024, 1, 1), date(2024, 3, 29))
+    real = etf_cache.atomic_write
+
+    def interrupted(path, write):
+        if path.name == "closes.parquet":
+            raise KeyboardInterrupt
+        real(path, write)
+
+    monkeypatch.setattr(etf_cache, "atomic_write", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        cache.bars(["SPY", "SHY"], date(2024, 1, 1), date(2024, 3, 29))
+    monkeypatch.setattr(etf_cache, "atomic_write", real)
+
+    # opens.parquet is new, closes.parquet old: the old coverage must not serve them
+    cache.bars(["SPY"], date(2024, 2, 1), date(2024, 2, 29))
+
+    assert len(fake.calls) == 3
 
 
 def test_a_corrupt_cache_is_a_miss(tmp_path):

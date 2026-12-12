@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -12,9 +12,18 @@ import pytest
 
 from hedge_fund.domain.g100 import G100_TICKERS, G100Status
 from hedge_fund.engine.allocation.g100_tracking import nav_points
+from hedge_fund.ports.etf_prices import EtfBars
 from hedge_fund.services.g100_cycle import G100RefusedError
 from tests.cycle_world import Clock
-from tests.g100_world import APRIL_30, APRIL_EVENING, MARCH_31, MARCH_EVENING, G100World, HardKill
+from tests.g100_world import (
+    APRIL_30,
+    APRIL_EVENING,
+    APRIL_MORNING,
+    MARCH_31,
+    MARCH_EVENING,
+    G100World,
+    HardKill,
+)
 
 LATER = MARCH_EVENING + timedelta(minutes=5)
 
@@ -47,6 +56,21 @@ def test_a_submitted_report_of_an_earlier_month_does_not_block_this_month(
 
     assert (march.as_of, april.as_of) == (MARCH_31, APRIL_30)
     assert april.status is G100Status.SUBMITTED
+
+
+def test_a_submitted_report_blocks_a_later_as_of_of_the_same_month(world: G100World) -> None:
+    full = world.data
+    day = pd.Timestamp(MARCH_31)
+    world.data = EtfBars(full.opens.drop(day), full.closes.drop(day))
+    early = world.run(APRIL_MORNING)  # the month-end bar is not there yet: as_of is March 28
+    assert early.as_of == date(2025, 3, 28)
+    world.data = full  # the 31st bar appears
+    world.answer(True)
+
+    with pytest.raises(G100RefusedError, match="already submitted"):
+        world.run(APRIL_MORNING + timedelta(minutes=5))
+
+    assert world.reports()[-1].failed_stage == "already_submitted"
 
 
 @pytest.mark.parametrize(

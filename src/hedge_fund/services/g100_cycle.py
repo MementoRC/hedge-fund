@@ -377,8 +377,19 @@ def _closes_on(closes: pd.DataFrame, as_of: date) -> dict[str, float]:
 
 
 def _check_not_submitted(reports: Sequence[G100Report], as_of: date) -> None:
-    """Step 5: refuse an as_of a non-dry-run report already used (``counts_as_submitted``)."""
-    used = [report for report in reports if report.as_of == as_of and counts_as_submitted(report)]
+    """Step 5: refuse a month a non-dry-run report already used (``counts_as_submitted``).
+
+    Matched by calendar month: a run before the month-end bar exists takes an earlier as_of of
+    the same month, and a rerun once that bar appears must not submit the month again.
+    """
+    month = (as_of.year, as_of.month)
+    used = [
+        report
+        for report in reports
+        if report.as_of is not None
+        and (report.as_of.year, report.as_of.month) == month
+        and counts_as_submitted(report)
+    ]
     if used:
         first = used[0]
         raise G100RefusedError(

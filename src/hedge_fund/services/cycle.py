@@ -551,10 +551,18 @@ def _open_orders(
 
     Looks up, at the broker, the ids of earlier non-dry-run reports whose fill deadline is
     still ahead, leaving out this plan's own ids (a re-run of the same ``as_of`` keeps the
-    broker's DUPLICATE path). ``now`` is read only when such reports exist.
+    broker's DUPLICATE path). ``now`` is read only when such reports exist. An unreadable
+    report may hold a sent order, so any of them raises PendingOrdersError (fail closed).
     """
     run.stage = "pending_orders"
-    reports = [r for r in deps.report_store.load_all().reports if not r.dry_run]
+    load = deps.report_store.load_all()
+    if load.unreadable:
+        names = ", ".join(sorted(load.unreadable))
+        raise PendingOrdersError(
+            f"{len(load.unreadable)} earlier cycle report(s) are unreadable and may hold a "
+            f"submitted order: {names}; fix or remove them before running another cycle"
+        )
+    reports = [r for r in load.reports if not r.dry_run]
     if not reports:
         return []
     at = now()

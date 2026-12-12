@@ -1430,6 +1430,27 @@ def test_orders_still_queued_from_the_evening_cycle_block_the_morning_one() -> N
     assert sorted(world.broker.looked_up) == listed
 
 
+UNREADABLE = {"2026-09-29_220000.json": "JSONDecodeError: Expecting value"}
+
+
+def test_an_unreadable_earlier_report_refuses_the_cycle_before_any_broker_call() -> None:
+    world = World()
+    world.report_store.unreadable.update(UNREADABLE)
+    message = str(_refused(world))
+    assert "2026-09-29_220000.json" in message
+    assert "unreadable" in message
+    assert world.broker.looked_up == []
+
+
+def test_an_unreadable_earlier_report_refuses_the_flatten_too() -> None:
+    world = _latched()
+    world.report_store.unreadable.update(UNREADABLE)
+    with pytest.raises(PendingOrdersError, match=re.escape("2026-09-29_220000.json")):
+        _run(world)
+    assert world.broker.submitted == []
+    assert world.broker.looked_up == []
+
+
 @pytest.mark.parametrize(
     "state",
     [

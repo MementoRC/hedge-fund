@@ -164,5 +164,13 @@ def run_metrics(run: BacktestRun) -> tuple[Headline, ...]:
         Headline("Sharpe (full window)", fmt_number(run.sharpe), window),
         Headline("Beta (full window)", fmt_number(run.beta), window),
         Headline("Breaker days", str(run.breaker_days), "Daily-loss plus drawdown breaker days"),
+        Headline(
+            "Breaker flattens",
+            str(run.flatten_count),
+            "Drawdown-breaker flattens of the whole book",
+        ),
+        Headline(
+            "Cooldown cycles", str(run.cooldown_cycles), "Rebalances held by the drawdown latch"
+        ),
         Headline("Trading days", str(run.trading_days), window),
     )

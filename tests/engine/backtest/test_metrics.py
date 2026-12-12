@@ -14,9 +14,11 @@ from hedge_fund.engine.backtest.metrics import (
     backtest_metrics,
     beta,
     daily_returns,
+    max_drawdown,
     performance,
     trading_costs,
 )
+from tests.viz.builders import make_points
 
 D0 = date(2024, 1, 1)
 
@@ -158,9 +160,14 @@ def test_backtest_metrics_assembles_the_parts():
     strategy = _curve(100.0, 120.0, 96.0, 115.2)
     benchmark = _curve(100.0, 110.0, 99.0, 108.9)
     events = (_event(SimEventKind.FILL, day=_day(1), shares=2, price=10.0, cost=0.01),)
-    result = backtest_metrics(strategy, benchmark, events, (), flagged=("Q",))
+    points = make_points(strategy)
+    result = backtest_metrics(strategy, benchmark, events, (), flagged=("Q",), points=points)
     assert result.strategy == performance(strategy)
     assert result.benchmark == performance(benchmark)
     assert result.beta == beta(strategy, benchmark)
     assert result.costs == trading_costs(events, strategy)
-    assert result.honesty == honesty((), events, strategy, flagged=("Q",))
+    assert result.honesty == honesty((), events, strategy, flagged=("Q",), points=points)
+
+
+def test_max_drawdown_is_the_largest_fall_from_a_peak():
+    assert max_drawdown(_curve(100.0, 120.0, 90.0, 130.0, 117.0)) == pytest.approx(0.25)

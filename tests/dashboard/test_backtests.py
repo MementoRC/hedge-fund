@@ -62,6 +62,8 @@ def test_run_metrics_label_every_stored_figure_full_window_and_carry_the_run_win
         ("Sharpe (full window)", "1.50"),
         ("Beta (full window)", "0.25"),
         ("Breaker days", "2"),
+        ("Breaker flattens", "1"),
+        ("Cooldown cycles", "0"),
         ("Trading days", "40"),
     ]
     assert shown[0].hint == "Run window: 2024-01-10 to 2024-03-08"
@@ -110,6 +112,8 @@ def test_every_run_metric_carries_its_hint() -> None:
         window,
         window,
         "Daily-loss plus drawdown breaker days",
+        "Drawdown-breaker flattens of the whole book",
+        "Rebalances held by the drawdown latch",
         window,
     ]
 
@@ -208,7 +212,7 @@ def test_a_classify_root_refusal_still_shows_the_runs(case: str, caption: str) -
     assert shown.startswith(caption)
     [table] = at.dataframe
     assert table.value.iloc[0]["Run"] == RUN_ID
-    assert len(at.metric) == 8
+    assert len(at.metric) == 10  # run_metrics: 8 figures + breaker flattens + cooldown cycles
     assert _charts(at) == 1
 
 
@@ -248,7 +252,7 @@ def test_runs_without_snapshots_show_the_figures_and_explain_the_missing_chart()
 
     assert len(at.exception) == 0
     assert len(at.dataframe) == 1
-    assert len(at.metric) == 8
+    assert len(at.metric) == 10  # run_metrics: 8 figures + breaker flattens + cooldown cycles
     assert _charts(at) == 0
     assert NO_EQUITY in [info.value for info in at.info]
     assert "`pixi run -e dev demo`" in NO_EQUITY

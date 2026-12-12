@@ -1,4 +1,4 @@
-"""Fold account snapshots into a NAV history: one point per date, the latest read wins.
+"""Fold account snapshots into a NAV history and latch points: one per date, latest read wins.
 
 Pure: no I/O, no clock. ``services/account.py`` reads the snapshots from a SnapshotStore.
 """
@@ -9,7 +9,7 @@ from collections.abc import Iterable
 from datetime import date, datetime
 
 from hedge_fund.domain.account import AccountSnapshot
-from hedge_fund.domain.risk import NavHistory, NavPoint
+from hedge_fund.domain.risk import LatchPoint, NavHistory, NavPoint
 from hedge_fund.engine.account.validate import validate_snapshot
 
 
@@ -22,6 +22,43 @@ def nav_history(snapshots: Iterable[AccountSnapshot], *, as_of: date) -> NavHist
     ValueError; identical ones collapse. The result does not depend on input order and
     passes ``validate_nav``; it is ``()`` when nothing is dated on or before ``as_of``.
     """
+    return tuple(
+        NavPoint(date=day, nav=read.equity) for day, read in _latest_reads(snapshots, as_of)
+    )
+
+
+def latch_points(snapshots: Iterable[AccountSnapshot], *, as_of: date) -> tuple[LatchPoint, ...]:
+    """One ``LatchPoint(date, equity, is_flat)`` per snapshot date on or before ``as_of``.
+
+    The same fold as ``nav_history`` (same validation, winner and conflict rule), so its
+    dates and NAVs are ``nav_history``'s. ``is_flat`` is the winning read's: it holds no
+    position (``validate_snapshot`` already rejects a zero-share holding).
+    """
+    return tuple(
+        LatchPoint(date=day, nav=read.equity, is_flat=not read.holdings)
+        for day, read in _latest_reads(snapshots, as_of)
+    )
+
+
+def since_reset(
+    snapshots: Iterable[AccountSnapshot], reset: date | None, *, as_of: date
+) -> tuple[AccountSnapshot, ...]:
+    """The snapshots a breaker replay starts from after a human reset dated ``reset``.
+
+    A reset on or before ``as_of`` drops every snapshot dated before it, so the all-time high,
+    the peak and the terminal flag all restart from the reset date. No reset, or one dated
+    after ``as_of`` (not in force yet), keeps every snapshot.
+    """
+    kept = tuple(snapshots)
+    if reset is None or reset > as_of:
+        return kept
+    return tuple(snapshot for snapshot in kept if snapshot.as_of >= reset)
+
+
+def _latest_reads(
+    snapshots: Iterable[AccountSnapshot], as_of: date
+) -> list[tuple[date, AccountSnapshot]]:
+    """(date, the read with the greatest ``observed_at``) per date on or before ``as_of``."""
     by_date: dict[date, dict[datetime, AccountSnapshot]] = {}
     for snapshot in snapshots:
         validate_snapshot(snapshot)
@@ -34,6 +71,4 @@ def nav_history(snapshots: Iterable[AccountSnapshot], *, as_of: date) -> NavHist
                 f"two different snapshots for {snapshot.as_of} observed at "
                 f"{snapshot.observed_at.isoformat()}"
             )
-    return tuple(
-        NavPoint(date=day, nav=reads[max(reads)].equity) for day, reads in sorted(by_date.items())
-    )
+    return [(day, reads[max(reads)]) for day, reads in sorted(by_date.items())]

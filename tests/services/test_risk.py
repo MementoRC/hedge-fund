@@ -10,14 +10,22 @@ import pytest
 
 from hedge_fund.domain.portfolio import TargetPortfolio
 from hedge_fund.domain.research import NameResearch, ResearchResult, Verdict
-from hedge_fund.domain.risk import BreakerState, NavPoint, RiskVerdict
+from hedge_fund.domain.risk import (
+    BreakerState,
+    LatchPoint,
+    LatchState,
+    LatchStatus,
+    NavPoint,
+    RiskFit,
+    RiskVerdict,
+)
 from hedge_fund.domain.shortlist import Candidate, Side
 from hedge_fund.engine.portfolio.risk_model import RiskParams
-from hedge_fund.engine.risk.breakers import BreakerParams
+from hedge_fund.engine.risk.breakers import BreakerParams, drawdown_latch
 from hedge_fund.engine.risk.factor_model import empty_breakdown
 from hedge_fund.engine.risk.limits import RiskLimits
 from hedge_fund.services.portfolio import build_portfolio
-from hedge_fund.services.risk import assess_portfolio
+from hedge_fund.services.risk import assess_portfolio, fit_portfolio
 from tests.factories import make_closes, snapshot_from
 
 # Three sectors of four random-walk names; within each sector the alphabetically 1st and
@@ -124,6 +132,41 @@ def test_empty_book_is_approved_with_a_zero_breakdown() -> None:
     )
 
 
+def test_fit_portfolio_turns_the_name_risk_veto_into_an_approval() -> None:
+    fitted, fit = fit_portfolio(_book(), SNAPSHOT, SPY)
+    verdict = _assess(fitted)
+    assert verdict.approved is True
+    assert fit.fits is True
+    assert fit.clipped != ()
+    assert fit.scale == 1.0
+    assert _assess(_book()).approved is False  # the input book is untouched
+
+
+def test_fit_portfolio_tightens_the_limits_it_is_given() -> None:
+    limits = RiskLimits(vol=0.02)
+    fitted, fit = fit_portfolio(_book(), SNAPSHOT, SPY, limits=limits)
+    assert fit.scale < 1.0
+    assert _assess(fitted, limits=limits).breakdown.total_vol <= 0.02 * (1 - 0.02) + 1e-12
+
+
+def test_fit_portfolio_leaves_an_empty_book_alone() -> None:
+    book = _empty()
+    fitted, fit = fit_portfolio(book, SNAPSHOT, SPY)
+    assert fitted is book
+    assert fit == RiskFit(scale=1.0, clipped=(), fits=True)
+
+
+@pytest.mark.parametrize("margin", [-0.01, 1.0, float("nan")])
+def test_fit_portfolio_rejects_an_invalid_margin_even_for_an_empty_book(margin: float) -> None:
+    with pytest.raises(ValueError, match="margin"):
+        fit_portfolio(_empty(), SNAPSHOT, SPY, margin=margin)
+
+
+def test_fit_portfolio_rejects_the_inputs_assess_portfolio_rejects() -> None:
+    with pytest.raises(ValueError, match="as_of"):
+        fit_portfolio(dataclasses.replace(_book(), as_of=AS_OF - timedelta(days=1)), SNAPSHOT, SPY)
+
+
 def test_tripped_breaker_halts_even_an_empty_book() -> None:
     nav = (NavPoint(AS_OF - timedelta(days=1), 100.0), NavPoint(AS_OF, 97.0))
     verdict = _assess(_empty(), nav=nav)
@@ -215,3 +258,39 @@ def test_flat_benchmark_propagates_the_factor_model_error() -> None:
     flat = pd.Series(400.0, index=SNAPSHOT.closes.index)
     with pytest.raises(ValueError, match="zero variance"):
         assess_portfolio(_book(), SNAPSHOT, flat)
+
+
+def test_a_still_latched_latch_halts() -> None:
+    # NAV never breaches, so a fresh replay (no latch) would not halt: only the latch can.
+    nav = (NavPoint(AS_OF - timedelta(days=1), 100.0), NavPoint(AS_OF, 100.0))
+    latched = LatchState(
+        status=LatchStatus.LATCHED,
+        trip_date=AS_OF - timedelta(days=39),
+        flat_date=None,
+        peak=100.0,
+        rearm_date=None,
+    )
+    verdict = _assess(_empty(), nav=nav, latch=latched)
+    assert verdict.halt is True
+    assert verdict.approved is False
+    assert verdict.breakers.drawdown_tripped is True
+    assert _assess(_empty(), nav=nav).halt is False  # same inputs, no latch: not halted
+
+
+def test_a_rearmed_latch_does_not_halt_below_the_all_time_peak() -> None:
+    # Tripped 39 days ago, flat from 38 days ago, re-armed yesterday at 90: 10% under 100.
+    points = tuple(
+        LatchPoint(AS_OF - timedelta(days=ago), nav, flat)
+        for ago, nav, flat in (
+            (40, 100.0, False),
+            (39, 90.0, False),
+            (38, 90.0, True),
+            (1, 90.0, True),
+            (0, 90.0, True),
+        )
+    )
+    nav = tuple(NavPoint(p.date, p.nav) for p in points)
+    verdict = _assess(_empty(), nav=nav, latch=drawdown_latch(points))
+    assert (verdict.approved, verdict.halt) == (True, False)
+    assert verdict.breakers.drawdown == 0.0
+    assert _assess(_empty(), nav=nav).halt is True  # no latch: a never-flat book stays tripped

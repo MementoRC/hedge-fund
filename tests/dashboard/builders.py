@@ -34,6 +34,7 @@ from tests.viz.builders import (
     DAY0,
     make_cycle,
     make_nav,
+    make_points,
     make_position,
     make_snapshots,
     make_target,
@@ -112,6 +113,8 @@ def make_run(**changes: Any) -> BacktestRun:
         sharpe=1.5,
         beta=0.25,
         breaker_days=2,
+        flatten_count=1,
+        cooldown_cycles=0,
         biases=(),
     )
     return dataclasses.replace(base, **changes)
@@ -246,7 +249,9 @@ def make_backtest_report(**changes: Any) -> BacktestReport:
         costs=SimCosts(),
         trading_days=len(curve),
         rebalances=1,
-        metrics=backtest_metrics(curve, make_nav(50.0, 51.0, 52.0, 53.0), (), (), flagged=()),
+        metrics=backtest_metrics(
+            curve, make_nav(50.0, 51.0, 52.0, 53.0), (), (), flagged=(), points=make_points(curve)
+        ),
     )
     return dataclasses.replace(base, **changes)
 
@@ -277,6 +282,15 @@ def trouble_state() -> RootState:
         fundamentals_unresolved={"YYY": "no filing"},
     )
     return make_state(cycles=(cycle,))
+
+
+def breaker_state() -> RootState:
+    """A flatten cycle and a cooldown cycle: no verdict, both halted by the breaker."""
+    cycles = (
+        make_cycle(DAY0, outcome=CycleOutcome.FLATTENED_BREAKER),
+        make_cycle(LATER, outcome=CycleOutcome.HALTED_COOLDOWN),
+    )
+    return make_state(cycles=cycles)
 
 
 def escaped_text_state() -> RootState:

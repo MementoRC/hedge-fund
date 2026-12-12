@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import tomllib
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +14,7 @@ import pytest
 from typer.testing import CliRunner, Result
 
 from hedge_fund import cli
-from hedge_fund.adapters.account import JsonSnapshotStore
+from hedge_fund.adapters.account import JsonBreakerResetStore, JsonSnapshotStore
 from hedge_fund.adapters.approval import ConsoleApprovalGate
 from hedge_fund.adapters.broker import AlpacaPaperBroker
 from hedge_fund.adapters.cost import load_prices
@@ -22,17 +22,19 @@ from hedge_fund.adapters.cycle import JsonCycleReportStore
 from hedge_fund.adapters.data.fred_provider import FredProvider
 from hedge_fund.adapters.research.store import JsonResearchStore
 from hedge_fund.adapters.research.tradingagents import TradingAgentsResearcher
+from hedge_fund.domain.account import AccountSnapshot
 from hedge_fund.domain.cost import BudgetPlan, Estimate, EstimateSource, PriceTable, Spend
-from hedge_fund.domain.cycle import CycleOptions, CycleOutcome, CycleReport
+from hedge_fund.domain.cycle import HALT_OUTCOMES, CycleOptions, CycleOutcome, CycleReport
 from hedge_fund.domain.execution import ExecutionReport, OrderRequest, SubmitResult, SubmitStatus
 from hedge_fund.domain.orders import Order, OrderAction
 from hedge_fund.domain.research import NameResearch, ResearchResult, RunRecord, Verdict
 from hedge_fund.domain.risk import BreakerState, RiskBreakdown, RiskVerdict, Violation
 from hedge_fund.domain.shortlist import Candidate, Side
+from hedge_fund.ports.lock import CycleLockedError
 from hedge_fund.ports.macro import MacroProviderError
 from hedge_fund.services.cycle import CycleDeps, PendingOrdersError, ReportSaveError
 from tests.cycle_world import AS_OF, EVENING, MACRO, SESSION, Clock, World
-from tests.fakes import FakeMacroProvider
+from tests.fakes import FakeMacroProvider, InMemorySnapshotStore
 
 REPO = Path(__file__).resolve().parents[1]
 NIGHT = datetime(2026, 10, 1, 2, 0, tzinfo=UTC)  # 2026-09-30 22:00 in New York
@@ -248,6 +250,17 @@ def test_open_orders_from_an_earlier_cycle_exit_1_with_the_message(
     assert "partial report" not in result.stderr
 
 
+def test_a_held_cycle_lock_exits_1_with_the_message(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    message = "another live cycle holds data/cycle.lock; not waiting, nothing submitted"
+    _canned(monkeypatch, CycleLockedError(message))
+    result = _invoke("--root", str(tmp_path))
+    assert result.exit_code == 1
+    assert message in result.stderr
+    assert "partial report" not in result.stderr
+
+
 def test_a_stale_as_of_exits_1(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     world = World()
     _use(monkeypatch, world)
@@ -313,6 +326,132 @@ def test_the_summary_names_the_verdict(
     violations = () if approved or halt else (Violation("gross", 2.5, 2.0, "sum of |weight|"),)
     verdict = RiskVerdict(AS_OF, approved, halt, violations, breakdown, breakers)
     _canned(monkeypatch, dataclasses.replace(BASE, verdict=verdict))
+    assert line in _invoke().stdout.splitlines()
+
+
+def test_the_summary_says_when_the_drawdown_latch_is_terminal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    breakdown = RiskBreakdown(0.0, 0.0, 0.0, 0.0, {}, {}, ())
+    breakers = BreakerState(0.0, 0.21, daily_tripped=False, drawdown_tripped=True, terminal=True)
+    verdict = RiskVerdict(AS_OF, False, True, (), breakdown, breakers)
+    _canned(monkeypatch, dataclasses.replace(BASE, verdict=verdict))
+    assert "verdict: halted (terminal drawdown latch, needs `hedge-fund breaker reset`)" in (
+        _invoke().stdout.splitlines()
+    )
+
+
+@pytest.mark.parametrize(
+    ("outcome", "line"),
+    [
+        pytest.param(
+            CycleOutcome.FLATTENED_BREAKER,
+            "verdict: halted, flattened (breaker) "
+            "(terminal drawdown latch, needs `hedge-fund breaker reset`)",
+            id="flatten",
+        ),
+        pytest.param(
+            CycleOutcome.HALTED_COOLDOWN,
+            "verdict: halted, cooling down (terminal drawdown latch, "
+            "needs `hedge-fund breaker reset`)",
+            id="cooldown",
+        ),
+    ],
+)
+def test_a_terminal_halt_does_not_look_like_an_ordinary_cooldown(
+    monkeypatch: pytest.MonkeyPatch, outcome: CycleOutcome, line: str
+) -> None:
+    _canned(monkeypatch, dataclasses.replace(BASE, outcome=outcome, terminal=True))
+    assert line in _invoke().stdout.splitlines()
+
+
+def test_a_terminal_cooldown_from_a_real_cycle_says_so(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    flat = [
+        AccountSnapshot(
+            as_of=AS_OF - timedelta(days=days),
+            observed_at=datetime.combine(AS_OF - timedelta(days=days), time(22), tzinfo=UTC),
+            equity=equity,
+            holdings=(),
+        )
+        for days, equity in ((2, 1_400_000.0), (1, 1_000_000.0))
+    ]
+    _use(monkeypatch, World(snapshot_store=InMemorySnapshotStore(flat)))
+    (tmp_path / "prices.toml").write_text("fallback_run_cost = 1.0\n", encoding="utf-8")
+    result = _invoke("--root", str(tmp_path), "--any-time")
+    assert result.exit_code == 0, result.output
+    assert "verdict: halted, cooling down (terminal drawdown latch" in result.stdout
+
+
+# --- breaker reset ------------------------------------------------------------------------
+
+
+def _reset(*args: str) -> Result:
+    return runner.invoke(cli.app, ["breaker", "reset", *args])
+
+
+def test_breaker_reset_writes_an_auditable_record_dated_today(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(cli, "clock", Clock(NIGHT))  # 2026-09-30 22:00 in New York
+    result = _reset("--root", str(tmp_path))
+    assert result.exit_code == 0, result.output
+    assert "breaker reset at 2026-09-30" in result.stdout
+    store = JsonBreakerResetStore(tmp_path)
+    assert store.latest() == date(2026, 9, 30)
+    [record] = (tmp_path / "breaker").iterdir()
+    assert json.loads(record.read_text(encoding="utf-8")) == {
+        "reset_at": "2026-09-30",
+        "recorded_at": NIGHT.isoformat(),
+    }
+
+
+def test_breaker_reset_at_a_date(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(cli, "clock", Clock(NIGHT))
+    result = _reset("--at", "2026-09-15", "--root", str(tmp_path))
+    assert result.exit_code == 0, result.output
+    assert JsonBreakerResetStore(tmp_path).latest() == date(2026, 9, 15)
+
+
+def test_breaker_reset_refuses_a_future_date(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(cli, "clock", Clock(NIGHT))
+    result = _reset("--at", "2026-10-01", "--root", str(tmp_path))
+    assert result.exit_code == 2
+    assert "after today" in click.unstyle(result.output)
+    assert not (tmp_path / "breaker").exists()
+
+
+def test_breaker_reset_reports_a_failed_write(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(cli, "clock", Clock(NIGHT))
+    (tmp_path / "breaker").write_text("not a directory", encoding="utf-8")
+    result = _reset("--root", str(tmp_path))
+    assert result.exit_code == 1
+    assert "cannot record the breaker reset" in result.output
+
+
+def test_every_halt_outcome_has_a_label() -> None:
+    assert set(cli._HALT_VERDICTS) == HALT_OUTCOMES
+
+
+@pytest.mark.parametrize(
+    ("outcome", "line"),
+    [
+        pytest.param(
+            CycleOutcome.FLATTENED_BREAKER, "verdict: halted, flattened (breaker)", id="flatten"
+        ),
+        pytest.param(CycleOutcome.HALTED_COOLDOWN, "verdict: halted, cooling down", id="cooldown"),
+        pytest.param(CycleOutcome.HALTED_PREFLIGHT, "verdict: halted, preflight", id="preflight"),
+    ],
+)
+def test_the_summary_names_a_breaker_cycle_as_halted(
+    monkeypatch: pytest.MonkeyPatch, outcome: CycleOutcome, line: str
+) -> None:
+    _canned(monkeypatch, dataclasses.replace(BASE, outcome=outcome))  # verdict is None
     assert line in _invoke().stdout.splitlines()
 
 
@@ -477,6 +616,7 @@ def test_build_deps_wires_the_real_adapters(tmp_path: Path) -> None:
     assert isinstance(deps.researcher, TradingAgentsResearcher)
     assert isinstance(deps.research_store, JsonResearchStore)
     assert isinstance(deps.snapshot_store, JsonSnapshotStore)
+    assert isinstance(deps.reset_store, JsonBreakerResetStore)
     assert isinstance(deps.gate, ConsoleApprovalGate)
     assert isinstance(deps.report_store, JsonCycleReportStore)
     assert isinstance(deps.macro, FredProvider)

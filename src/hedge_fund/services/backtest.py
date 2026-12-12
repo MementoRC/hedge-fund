@@ -21,6 +21,7 @@ from hedge_fund.domain.backtest import (
 from hedge_fund.domain.cycle import CycleOptions, CycleOutcome, CycleReport
 from hedge_fund.domain.risk import NavHistory
 from hedge_fund.domain.shortlist import Shortlist
+from hedge_fund.engine.account import latch_points
 from hedge_fund.engine.backtest.benchmark import BENCHMARK, benchmark_curve
 from hedge_fund.engine.backtest.calendar import in_window, rebalance_days, trading_days
 from hedge_fund.engine.backtest.clock import SimClock
@@ -35,7 +36,7 @@ from hedge_fund.ports.macro import MacroProvider
 from hedge_fund.ports.research import Researcher, ResearchStore
 from hedge_fund.ports.sim_broker import SimBroker
 from hedge_fund.services.account import load_nav_history, record_snapshot
-from hedge_fund.services.cycle import CycleDeps, CycleParams, plan_shortlist, run_cycle
+from hedge_fund.services.cycle import CycleDeps, CycleParams, plan_data, run_cycle, select_shortlist
 
 MIN_TRADING_DAYS = 3  # the metrics need a curve of at least three points
 
@@ -45,6 +46,8 @@ ACCEPTED_OUTCOMES = frozenset(
         CycleOutcome.NOTHING_TO_DO,
         CycleOutcome.BLOCKED,
         CycleOutcome.HALTED_PREFLIGHT,
+        CycleOutcome.FLATTENED_BREAKER,
+        CycleOutcome.HALTED_COOLDOWN,
     }
 )
 
@@ -78,11 +81,14 @@ class BacktestDeps:
     macro: Callable[[date], MacroProvider]
     researcher: Callable[[Shortlist], Researcher]
     params: CycleParams = field(default_factory=CycleParams)
+    max_halt_streak: int = 6
 
 
 def backtest_run_id(deps: BacktestDeps, start: date, end: date) -> str:
-    """``<start>_<end>_<sha12>``: the hash covers the digest, window, cash, costs and params."""
-    key = repr((deps.store_digest, start, end, deps.cash, deps.costs, deps.params))
+    """``<start>_<end>_<sha12>``: the hash covers digest, window, cash, costs, params, halt limit."""
+    key = repr(
+        (deps.store_digest, start, end, deps.cash, deps.costs, deps.params, deps.max_halt_streak)
+    )
     return f"{start}_{end}_{hashlib.sha256(key.encode()).hexdigest()[:12]}"
 
 
@@ -125,7 +131,9 @@ def run_backtest(
         deps.broker.events,
         reports,
         flagged=flagged,
+        points=latch_points(deps.snapshot_store.snapshots(), as_of=end),
         params=deps.params.breakers,
+        max_halt_streak=deps.max_halt_streak,
     )
     return BacktestReport(
         run_id=backtest_run_id(deps, start, end),
@@ -166,7 +174,7 @@ def _rebalance(
     cycle: CycleRunner,
     clock: SimClock,
 ) -> CycleReport:
-    """One cycle on ``day``, fed the shortlist it will build, checked against what it did."""
+    """One cycle on ``day``, fed the planned data and the shortlist built from it, checked against what it did."""
     base = CycleDeps(
         universe=universe.members(day),
         prices=deps.prices(day),
@@ -181,7 +189,8 @@ def _rebalance(
         params=deps.params,
     )
     try:
-        planned = plan_shortlist(base, day)
+        data = plan_data(base, day)
+        planned = select_shortlist(base, data)
     except Exception as exc:
         raise BacktestError(f"shortlist planning failed on {day}: {exc}") from exc
     options = CycleOptions(any_time=True, fresh_research=True, budget=None)
@@ -192,6 +201,7 @@ def _rebalance(
             today=day,
             options=options,
             now=clock,
+            data=data,
         )
     except Exception as exc:
         raise BacktestError(f"run_cycle failed on {day}: {exc}") from exc

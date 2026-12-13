@@ -8,12 +8,13 @@ ERROR / INTERRUPTED report naming the failed stage, then re-raises.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from contextlib import ExitStack
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 
 import pandas as pd
 
-from hedge_fund.domain.account import AccountSnapshot
+from hedge_fund.domain.account import AccountSnapshot, Adoption
 from hedge_fund.domain.approval import ApprovalDecision, ApprovalStatus
 from hedge_fund.domain.cost import BudgetPlan, PriceTable, Spend
 from hedge_fund.domain.cycle import CycleOptions, CycleOutcome, CycleReport
@@ -41,6 +42,7 @@ from hedge_fund.engine.execution import (
     prepare_submission,
     session_opened,
 )
+from hedge_fund.engine.execution.resulting import post_deferral_violations
 from hedge_fund.engine.factors.macro import macro_series_problem
 from hedge_fund.engine.factors.score import score
 from hedge_fund.engine.ledger.deadline import fill_deadline
@@ -68,13 +70,15 @@ from hedge_fund.engine.risk.breakers import (
 from hedge_fund.engine.risk.limits import DEFAULT_LIMITS, RiskLimits
 from hedge_fund.engine.shortlist.select import DEFAULT_SHORTLIST, ShortlistParams, shortlist
 from hedge_fund.ports.account import SnapshotStore
+from hedge_fund.ports.adoption import AdoptionStore
 from hedge_fund.ports.approval import ApprovalGate
 from hedge_fund.ports.breaker import BreakerResetStore
 from hedge_fund.ports.broker import Broker, OrderDataError
 from hedge_fund.ports.cycle import CycleReportStore
 from hedge_fund.ports.data import DataProvider
 from hedge_fund.ports.fundamentals import FundamentalsProvider
-from hedge_fund.ports.lock import CycleLock
+from hedge_fund.ports.ledger import FillStore
+from hedge_fund.ports.lock import AccountLock, CycleLock
 from hedge_fund.ports.macro import MacroProvider, MacroProviderError
 from hedge_fund.ports.research import Researcher, ResearchStore
 from hedge_fund.services.account import read_snapshot
@@ -121,6 +125,10 @@ class PendingOrdersError(RuntimeError):
     """Outside dry-run, orders an earlier cycle submitted are still open at the broker."""
 
 
+class AdoptionRequiredError(RuntimeError):
+    """An empty data root meets a broker account that already holds positions or open orders."""
+
+
 class FlattenError(RuntimeError):
     """A breaker flatten leg came back REJECTED or ERROR; the next cycle retries the flatten."""
 
@@ -164,6 +172,9 @@ class CycleDeps:
     price_table: PriceTable = field(default_factory=PriceTable)
     reset_store: BreakerResetStore | None = None
     cycle_lock: CycleLock | None = None
+    fills: FillStore | None = None  # settled orders (final) need no broker lookup
+    account_lock: AccountLock | None = None  # per broker account, shared by every data root
+    adoption: AdoptionStore | None = None  # None: no guard against an empty root
 
 
 @dataclass
@@ -192,6 +203,7 @@ class _Run:
     spend: Spend | None = None
     risk_fit: RiskFit | None = None
     terminal: bool = False
+    intent: CycleReport | None = None  # saved before the first order is sent
 
     def report(self, outcome: CycleOutcome, error: BaseException | None) -> CycleReport:
         """The report so far; ``failed_stage`` and ``error`` only when ``error`` is set."""
@@ -253,11 +265,78 @@ def run_cycle(
     Outside dry-run, with ``deps.cycle_lock`` set, the whole cycle (account read to
     submission) runs under that exclusive lock; while another live cycle holds it this one
     raises CycleLockedError at once: nothing is read, submitted or reported.
+
+    Outside dry-run, with ``deps.account_lock`` set, the cycle also holds the lock of the
+    broker's account (the lock lives outside the data root, so two roots on one account
+    exclude each other), and with ``deps.adoption`` set an empty root over an account that
+    holds positions or open orders raises AdoptionRequiredError unless ``options.adopt_account``
+    (see ``_check_adoption``); both happen before anything is read, submitted or reported.
     """
-    if options.dry_run or deps.cycle_lock is None:
+    if options.dry_run:
         return _run_and_save(deps, as_of=as_of, today=today, options=options, now=now, data=data)
-    with deps.cycle_lock.hold():
+    with ExitStack() as held:
+        if deps.cycle_lock is not None:
+            held.enter_context(deps.cycle_lock.hold())
+        _hold_account(deps, held, options=options, now=now)
         return _run_and_save(deps, as_of=as_of, today=today, options=options, now=now, data=data)
+
+
+def _hold_account(
+    deps: CycleDeps, held: ExitStack, *, options: CycleOptions, now: Callable[[], datetime]
+) -> None:
+    """The per-account lock (every data root on the account shares it), then the adoption guard.
+
+    Both are off while ``deps.account_lock`` / ``deps.adoption`` are None. The account id is
+    the broker's; one that is missing raises ValueError (nothing is read, sent or reported).
+    """
+    if deps.account_lock is None and deps.adoption is None:
+        return
+    account_id = deps.broker.account().account_id
+    if account_id is None:
+        raise ValueError("the broker's account endpoint reported no account id")
+    if deps.account_lock is not None:
+        held.enter_context(deps.account_lock(account_id).hold())
+    if deps.adoption is not None:
+        _check_adoption(deps, deps.adoption, account_id, options=options, now=now)
+
+
+def _check_adoption(
+    deps: CycleDeps,
+    store: AdoptionStore,
+    account_id: str,
+    *,
+    options: CycleOptions,
+    now: Callable[[], datetime],
+) -> None:
+    """Refuse an empty root over a busy account unless a human adopted it.
+
+    ``options.adopt_account`` records the marker (once; never overwritten) and lets the run
+    go on. Without it, a root with a marker, a snapshot, a live report or an unreadable report
+    goes on; an empty root over an account with positions or open orders raises
+    AdoptionRequiredError, before any snapshot or report is written (a refusal must not
+    create the history that would lift it). A flat account with no open orders is not refused.
+    """
+    marker = store.load(account_id)
+    if options.adopt_account and marker is None:
+        store.save(Adoption(account_id=account_id, adopted_at=now()))
+        return
+    if marker is not None or _root_has_history(deps):
+        return
+    positions, open_orders = len(deps.broker.positions()), deps.broker.open_order_count()
+    if positions or open_orders:
+        raise AdoptionRequiredError(
+            f"account {account_id} holds {positions} position(s) and {open_orders} open "
+            "order(s), but this root has no snapshot or report of it; if this root should take "
+            "the account over, rerun with --adopt-account"
+        )
+
+
+def _root_has_history(deps: CycleDeps) -> bool:
+    """A snapshot, a non-dry-run report or an unreadable report: the root has run live before."""
+    if deps.snapshot_store.snapshots():
+        return True
+    load = deps.report_store.load_all()
+    return bool(load.unreadable) or any(not report.dry_run for report in load.reports)
 
 
 def _run_and_save(
@@ -280,13 +359,27 @@ def _run_and_save(
             error.add_note(
                 f"the cycle report could not be saved: {type(save_error).__name__}: {save_error}"
             )
+        else:
+            _discard_intent(deps, run)
         raise
     report = run.report(outcome, None)
     try:
         deps.report_store.save(report)
     except Exception as save_error:
         raise ReportSaveError(report) from save_error
+    _discard_intent(deps, run)
     return report
+
+
+def _discard_intent(deps: CycleDeps, run: _Run) -> None:
+    """Best effort: the run's own report is saved, so its intent is redundant. A failed
+    unlink leaves a stale intent that ``load_all`` drops because the final report exists."""
+    if run.intent is None:
+        return
+    try:
+        deps.report_store.discard_intent(run.intent)
+    except OSError:
+        return
 
 
 def _cycle(
@@ -414,6 +507,16 @@ def _plan(
     plan = generate_orders(
         target, verdict, current.holdings, sizing, current.equity, params=params.orders
     )
+    # deferred flip open legs leave their names flat: the exposure caps must hold on that book too
+    breaches = post_deferral_violations(target, plan, params.limits)
+    if breaches:
+        run.stage = "risk"
+        ordered = tuple(sorted((*verdict.violations, *breaches), key=lambda v: (v.check, v.detail)))
+        verdict = run.verdict = replace(verdict, approved=False, violations=ordered)
+        run.stage = "orders"
+        plan = generate_orders(
+            target, verdict, current.holdings, sizing, current.equity, params=params.orders
+        )
     run.plan = plan
     return verdict, plan
 
@@ -479,7 +582,10 @@ def _flatten_or_cool_down(
         return CycleOutcome.DRY_RUN
     if _open_orders(deps, run, plan, now):
         return CycleOutcome.HALTED_COOLDOWN
-    # _open_orders moves the stage; a failed leg reports "flatten"
+    # prices and lookups took time: the window may have closed since the first check
+    if _window_closed(run, options, now) is not None:
+        return CycleOutcome.HALTED_COOLDOWN
+    # _open_orders and _window_closed move the stage; a failed leg reports "flatten"
     run.stage = "flatten"
     execution = _execute(deps, run, plan)
     failed = [result for result in execution.results if result.status in _FLATTEN_FAILED]
@@ -492,12 +598,26 @@ def _flatten_or_cool_down(
 
 
 def _execute(deps: CycleDeps, run: _Run, plan: OrderPlan) -> ExecutionReport:
-    """``execute_plan`` into ``run.execution``; if it raises, the run records the plan's ids."""
+    """The intent report, then ``execute_plan`` into ``run.execution``.
+
+    The intent (INTERRUPTED, every planned id as sent-unacknowledged) is saved before the
+    first order goes out, so a hard kill or a failed final save still leaves a record the
+    next cycle's open-orders check and settle see; if it cannot be saved nothing is sent.
+    If ``execute_plan`` raises, the run records the plan's ids in its own report.
+    """
+    ids = _planned_ids(plan)
+    intent = replace(
+        run.report(CycleOutcome.INTERRUPTED, None),
+        execution_interrupted=True,
+        planned_client_order_ids=ids,
+    )
+    deps.report_store.save_intent(intent)
+    run.intent = intent
     try:
         execution = execute_plan(plan, deps.broker)
     except BaseException:
         run.execution_interrupted = True
-        run.planned_client_order_ids = _planned_ids(plan)
+        run.planned_client_order_ids = ids
         raise
     run.execution = execution
     return execution
@@ -549,20 +669,35 @@ def _open_orders(
 ) -> list[SubmittedOrder]:
     """Earlier cycles' orders still open at the broker, by client_order_id.
 
-    Looks up, at the broker, the ids of earlier non-dry-run reports whose fill deadline is
-    still ahead, leaving out this plan's own ids (a re-run of the same ``as_of`` keeps the
-    broker's DUPLICATE path). ``now`` is read only when such reports exist.
+    Looks up, at the broker, every id of the earlier non-dry-run reports that has no recorded
+    fill (``deps.fills``), whatever its fill deadline (a market holiday can leave an opg order
+    pending past it), leaving out this plan's own ids (a re-run of the same ``as_of`` keeps
+    the broker's DUPLICATE path). The deadline only ends the wait on an unacknowledged id the
+    broker does not know (``is_open``). ``now`` is read only when such reports exist. An
+    unreadable report may hold a sent order, so any of them raises PendingOrdersError (fail
+    closed).
     """
     run.stage = "pending_orders"
-    reports = [r for r in deps.report_store.load_all().reports if not r.dry_run]
+    load = deps.report_store.load_all()
+    if load.unreadable:
+        names = ", ".join(sorted(load.unreadable))
+        raise PendingOrdersError(
+            f"{len(load.unreadable)} earlier cycle report(s) are unreadable and may hold a "
+            f"submitted order: {names}; fix or remove them before running another cycle"
+        )
+    reports = [r for r in load.reports if not r.dry_run]
     if not reports:
         return []
     at = now()
-    live = [report for report in reports if fill_deadline(report.started_at) > at]
-    orders, _ = submitted_orders(live)
-    own = set(_planned_ids(plan))
+    orders, _ = submitted_orders(reports)
+    settled = (
+        set() if deps.fills is None else {fill.client_order_id for fill in deps.fills.load_all()}
+    )
+    skipped = set(_planned_ids(plan)) | settled
     return [
-        orders[cid] for cid in sorted(orders.keys() - own) if _is_open(deps.broker, orders[cid], at)
+        orders[cid]
+        for cid in sorted(orders.keys() - skipped)
+        if _is_open(deps.broker, orders[cid], at)
     ]
 
 

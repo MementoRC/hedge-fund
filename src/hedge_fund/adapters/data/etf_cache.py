@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -15,6 +17,7 @@ from hedge_fund.adapters.data._clock import market_today
 from hedge_fund.ports.etf_prices import EtfBars, EtfBarsProvider
 
 _ONE_DAY = timedelta(days=1)
+LOCK_FILE = ".lock"
 
 
 @dataclass(frozen=True)
@@ -45,7 +48,22 @@ class CachingEtfBars:
         self._clock = clock
 
     def bars(self, tickers: Sequence[str], start: date, end: date) -> EtfBars:
-        requested = list(tickers)
+        with self._locked():
+            return self._bars(list(tickers), start, end)
+
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        """Exclusive, blocking ``flock`` on ``<cache_dir>/.lock``: the three files are published
+        in separate steps, so concurrent runs on one cache directory must not interleave."""
+        self._dir.mkdir(parents=True, exist_ok=True)
+        with (self._dir / LOCK_FILE).open("a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+    def _bars(self, requested: list[str], start: date, end: date) -> EtfBars:
         cached = self._read()
         if cached is not None and cached.covers(requested, start, end):
             try:

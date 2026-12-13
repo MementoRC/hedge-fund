@@ -32,6 +32,9 @@ class Broker(Protocol):
     def account(self) -> Account:
         """Current account; ``equity`` is what 6d records as NAV."""
 
+    def open_order_count(self) -> int:
+        """How many orders are open at the broker (any client_order_id), however old."""
+
     def positions(self) -> tuple[Holding, ...]:
         """Signed whole shares (+ long, - short), sorted by ticker, one entry per ticker.
 

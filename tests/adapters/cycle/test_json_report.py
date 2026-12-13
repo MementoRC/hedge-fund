@@ -493,6 +493,69 @@ def test_an_undecodable_run_file_is_listed_and_skipped(tmp_path: Path) -> None:
     }
 
 
+def test_an_intent_is_written_beside_the_final_name_and_loads(tmp_path: Path) -> None:
+    store = JsonCycleReportStore(tmp_path)
+    intent = dataclasses.replace(REPORT, verdict=None, execution_interrupted=True)
+    store.save_intent(intent)
+    assert [path.name for path in _runs(tmp_path)] == ["2026-09-30_220509.intent.json"]
+    assert store.load_all().reports == (intent,)
+
+
+def test_an_intent_whose_final_report_exists_is_dropped_on_load(tmp_path: Path) -> None:
+    store = JsonCycleReportStore(tmp_path)
+    final = dataclasses.replace(REPORT, verdict=None)
+    store.save_intent(dataclasses.replace(final, execution_interrupted=True))
+    store.save(final)
+    load = store.load_all()
+    assert load.reports == (final,)
+    assert load.unreadable == {}
+
+
+def test_an_intent_is_kept_when_its_final_report_is_unreadable(tmp_path: Path) -> None:
+    store = JsonCycleReportStore(tmp_path)
+    intent = dataclasses.replace(REPORT, verdict=None, execution_interrupted=True)
+    store.save_intent(intent)
+    (tmp_path / "runs" / "2026-09-30_220509.json").write_text("{", encoding="utf-8")
+    load = store.load_all()
+    assert load.reports == (intent,)
+    assert list(load.unreadable) == ["2026-09-30_220509.json"]
+
+
+def test_an_intent_is_kept_when_the_same_name_report_is_a_dry_run(tmp_path: Path) -> None:
+    store = JsonCycleReportStore(tmp_path)
+    intent = dataclasses.replace(REPORT, verdict=None, dry_run=False, execution_interrupted=True)
+    store.save_intent(intent)
+    store.save(dataclasses.replace(intent, dry_run=True, execution_interrupted=False))
+    assert intent in store.load_all().reports
+
+
+def test_discarding_an_intent_removes_it_and_tolerates_a_missing_one(tmp_path: Path) -> None:
+    store = JsonCycleReportStore(tmp_path)
+    intent = dataclasses.replace(REPORT, verdict=None)
+    store.save_intent(intent)
+    store.discard_intent(intent)
+    store.discard_intent(intent)
+    assert _runs(tmp_path) == []
+
+
+def test_an_intent_is_refused_when_the_final_report_or_intent_exists(tmp_path: Path) -> None:
+    store = JsonCycleReportStore(tmp_path)
+    report = dataclasses.replace(REPORT, verdict=None)
+    store.save_intent(report)
+    with pytest.raises(FileExistsError, match="intent"):
+        store.save_intent(report)
+    store.save(report)
+    with pytest.raises(FileExistsError, match="report"):
+        store.save_intent(report)
+
+
+def test_an_unreadable_intent_is_listed_not_raised(tmp_path: Path) -> None:
+    store = JsonCycleReportStore(tmp_path)
+    (tmp_path / "runs").mkdir()
+    (tmp_path / "runs" / "2026-09-30_220509.intent.json").write_text("{", encoding="utf-8")
+    assert list(store.load_all().unreadable) == ["2026-09-30_220509.intent.json"]
+
+
 def test_a_run_file_with_a_wrong_container_type_is_listed_not_raised(tmp_path: Path) -> None:
     store = JsonCycleReportStore(tmp_path)
     store.save(dataclasses.replace(REPORT, verdict=None))

@@ -130,6 +130,9 @@ class SimulatedBroker:
         held = sum(n * self.marks[t] for t, n in self.shares.items())
         return Account(equity=self.cash + held)
 
+    def open_order_count(self) -> int:
+        return sum(1 for sim in self.orders.values() if sim.state is OrderState.PENDING)
+
     def positions(self) -> tuple[Holding, ...]:
         return tuple(Holding(t, n) for t, n in sorted(self.shares.items()) if n != 0)
 

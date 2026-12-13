@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import fcntl
+import threading
 from datetime import date
 from pathlib import Path
 
@@ -18,6 +20,60 @@ TODAY = date(2024, 4, 1)
 
 def _cache(fake: FakeEtfBars, tmp_path: Path, today: date = TODAY) -> CachingEtfBars:
     return CachingEtfBars(fake, tmp_path / "etf", clock=lambda: today)
+
+
+def _lock_is_held(cache_dir: Path) -> bool:
+    """True when another open file description holds the cache directory's flock."""
+    with (cache_dir / ".lock").open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(handle, fcntl.LOCK_UN)
+        return False
+
+
+def test_the_refetch_and_write_run_under_the_cache_directory_lock(tmp_path):
+    held: list[bool] = []
+
+    class Probe(FakeEtfBars):
+        def bars(self, tickers, start, end):
+            held.append(_lock_is_held(tmp_path / "etf"))
+            return super().bars(tickers, start, end)
+
+    _cache(Probe(DATA), tmp_path).bars(["SPY"], date(2024, 1, 1), date(2024, 3, 29))
+
+    assert held == [True]
+    assert not _lock_is_held(tmp_path / "etf")  # released afterwards
+
+
+def test_a_second_writer_on_the_same_cache_waits_for_the_first(tmp_path):
+    cache_dir = tmp_path / "etf"
+    cache_dir.mkdir()
+    started, fetching, done = threading.Event(), threading.Event(), threading.Event()
+
+    class Signalling(FakeEtfBars):
+        def bars(self, tickers, start, end):
+            fetching.set()  # only reached once the cache lock is taken
+            return super().bars(tickers, start, end)
+
+    def second() -> None:
+        started.set()
+        _cache(Signalling(DATA), tmp_path).bars(["SPY"], date(2024, 1, 1), date(2024, 3, 29))
+        done.set()
+
+    with (cache_dir / ".lock").open("a") as first:
+        fcntl.flock(first, fcntl.LOCK_EX)
+        worker = threading.Thread(target=second)
+        worker.start()
+        assert started.wait(10)  # the worker is running and about to call the cache
+        assert not fetching.wait(0.3)  # blocked behind the first writer
+        assert not done.is_set()
+        assert not (cache_dir / "coverage.json").exists()
+    worker.join(timeout=10)  # the first writer's handle closed: its lock is released
+
+    assert done.is_set()
+    assert (cache_dir / "coverage.json").is_file()
 
 
 def test_a_miss_fetches_and_a_covered_request_is_served_from_disk(tmp_path):

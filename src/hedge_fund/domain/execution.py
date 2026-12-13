@@ -14,9 +14,13 @@ REASON_REDUCING_FAILED = "reducing-leg-failed"
 
 @dataclass(frozen=True)
 class Account:
-    """Broker account snapshot; ``equity`` is what 6d records as NAV."""
+    """Broker account snapshot; ``equity`` is what 6d records as NAV.
+
+    ``account_id`` is the broker's own id for the account, None when it reports none.
+    """
 
     equity: float
+    account_id: str | None = None
 
 
 class SubmitStatus(StrEnum):

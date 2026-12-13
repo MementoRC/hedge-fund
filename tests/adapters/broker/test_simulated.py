@@ -189,6 +189,17 @@ def test_pending_order_is_open() -> None:
     assert is_open(state, acknowledged=True, deadline=now + timedelta(hours=1), now=now)
 
 
+def test_open_order_count_is_the_pending_orders_and_the_account_has_no_id() -> None:
+    broker = _broker()
+    assert broker.open_order_count() == 0
+    broker.submit(_request("c1"))
+    broker.submit(_request("c2"))
+    assert broker.open_order_count() == 2
+    broker.orders["c1"].state = OrderState.FILLED
+    assert broker.open_order_count() == 1
+    assert broker.account().account_id is None
+
+
 def test_orders_remember_the_submission_day() -> None:
     broker = _broker()
     broker.submit(_request("early"))

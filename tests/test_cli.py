@@ -15,6 +15,8 @@ from typer.testing import CliRunner, Result
 
 from hedge_fund import cli
 from hedge_fund.adapters.account import JsonBreakerResetStore, JsonSnapshotStore
+from hedge_fund.adapters.account.file_lock import FileCycleLock
+from hedge_fund.adapters.account.json_adoption import JsonAdoptionStore
 from hedge_fund.adapters.approval import ConsoleApprovalGate
 from hedge_fund.adapters.broker import AlpacaPaperBroker
 from hedge_fund.adapters.cost import load_prices
@@ -32,7 +34,12 @@ from hedge_fund.domain.risk import BreakerState, RiskBreakdown, RiskVerdict, Vio
 from hedge_fund.domain.shortlist import Candidate, Side
 from hedge_fund.ports.lock import CycleLockedError
 from hedge_fund.ports.macro import MacroProviderError
-from hedge_fund.services.cycle import CycleDeps, PendingOrdersError, ReportSaveError
+from hedge_fund.services.cycle import (
+    AdoptionRequiredError,
+    CycleDeps,
+    PendingOrdersError,
+    ReportSaveError,
+)
 from tests.cycle_world import AS_OF, EVENING, MACRO, SESSION, Clock, World
 from tests.fakes import FakeMacroProvider, InMemorySnapshotStore
 
@@ -161,6 +168,30 @@ def test_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert deps == (Path("data"), Path("data") / "prices.toml")
     assert (kwargs["as_of"], kwargs["today"]) == (AS_OF, AS_OF)
     assert kwargs["options"] == CycleOptions()
+
+
+def test_adopt_account_is_a_flag_that_reaches_the_options_and_is_off_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    help_text = click.unstyle(runner.invoke(cli.app, ["cycle", "--help"]).output)
+    assert "--adopt-account" in help_text
+    calls = _canned(monkeypatch, BASE)
+    assert _invoke("--adopt-account").exit_code == 0
+    assert _invoke().exit_code == 0
+    [(_, adopting), (_, plain)] = calls
+    assert adopting["options"] == CycleOptions(adopt_account=True)
+    assert plain["options"].adopt_account is False
+
+
+def test_a_root_that_must_be_adopted_exits_1_with_the_message(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    message = "account a1 holds 2 position(s); rerun with --adopt-account to take it over"
+    _canned(monkeypatch, AdoptionRequiredError(message))
+    result = _invoke("--root", str(tmp_path))
+    assert result.exit_code == 1
+    assert message in result.stderr
+    assert "partial report" not in result.stderr
 
 
 def test_k_must_be_at_least_one(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -607,8 +638,56 @@ def credentials(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SEC_USER_AGENT", "Test test@example.com")
 
 
+def test_the_state_dir_is_injectable_then_xdg_then_the_home_default(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    for name in ("HEDGE_FUND_STATE_DIR", "XDG_STATE_HOME"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    assert cli.state_dir() == tmp_path / "home" / ".local" / "state" / "hedge-fund"
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
+    assert cli.state_dir() == tmp_path / "xdg" / "hedge-fund"
+    monkeypatch.setenv("HEDGE_FUND_STATE_DIR", str(tmp_path / "injected"))
+    assert cli.state_dir() == tmp_path / "injected"
+
+
+def test_a_relative_state_dir_is_refused_and_a_relative_xdg_home_ignored(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("HEDGE_FUND_STATE_DIR", raising=False)
+    monkeypatch.setenv("XDG_STATE_HOME", "relative/state")
+    assert cli.state_dir() == tmp_path / "home" / ".local" / "state" / "hedge-fund"
+    monkeypatch.setenv("HEDGE_FUND_STATE_DIR", "relative/injected")
+    with pytest.raises(ValueError, match="absolute"):
+        cli.state_dir()
+
+
 @pytest.mark.usefixtures("credentials")
-def test_build_deps_wires_the_real_adapters(tmp_path: Path) -> None:
+def test_build_deps_locks_per_account_under_the_state_dir_and_adopts_under_the_root(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("HEDGE_FUND_STATE_DIR", str(tmp_path / "state"))
+    deps = cli.build_deps(tmp_path / "root", tmp_path / "prices.toml")
+    assert isinstance(deps.cycle_lock, FileCycleLock)
+    assert deps.cycle_lock.path == tmp_path / "root" / "cycle.lock"  # the root lock stays
+    assert deps.account_lock is not None
+    lock = deps.account_lock("acct-1")
+    assert isinstance(lock, FileCycleLock)
+    assert lock.path == tmp_path / "state" / "locks" / "acct-1.lock"
+    assert isinstance(deps.adoption, JsonAdoptionStore)
+    deps_elsewhere = cli.build_deps(tmp_path / "other-root", tmp_path / "prices.toml")
+    assert deps_elsewhere.account_lock is not None
+    other_lock = deps_elsewhere.account_lock("acct-1")
+    assert isinstance(other_lock, FileCycleLock)
+    assert other_lock.path == lock.path  # two roots, one account, one lock file
+
+
+@pytest.mark.usefixtures("credentials")
+def test_build_deps_wires_the_real_adapters(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("HEDGE_FUND_STATE_DIR", str(tmp_path / "state"))
     deps = cli.build_deps(tmp_path, tmp_path / "prices.toml")
     assert deps.price_table == PriceTable()
     assert deps.universe.name == "sp500"

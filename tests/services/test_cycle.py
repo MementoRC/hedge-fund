@@ -8,6 +8,7 @@ import math
 import re
 from collections.abc import Callable, Sequence
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from fractions import Fraction
 from typing import Any, NoReturn
 
@@ -18,12 +19,14 @@ from hedge_fund.domain.account import AccountSnapshot
 from hedge_fund.domain.approval import ApprovalStatus
 from hedge_fund.domain.cycle import CycleOptions, CycleOutcome, CycleReport
 from hedge_fund.domain.execution import SubmitStatus
-from hedge_fund.domain.ledger import OrderState, OrderStatus, Split
+from hedge_fund.domain.ledger import Fill, FillStatus, OrderState, OrderStatus, Split
 from hedge_fund.domain.macro import MACRO_SERIES, RATE_SERIES, RISKOFF_SERIES
 from hedge_fund.domain.orders import Holding, OrderAction, OrderPlan
+from hedge_fund.domain.portfolio import Position, TargetPortfolio
 from hedge_fund.domain.research import Rating, ResearchResult, Verdict
 from hedge_fund.domain.risk import NavPoint
 from hedge_fund.domain.scores import ScoreResult
+from hedge_fund.domain.shortlist import Side
 from hedge_fund.engine.orders import OrderParams
 from hedge_fund.engine.portfolio.alpha import AlphaParams
 from hedge_fund.engine.portfolio.correlation import CorrelationParams
@@ -46,6 +49,7 @@ from hedge_fund.services.cycle import (
 )
 from hedge_fund.services.portfolio import build_portfolio, fetch_benchmark
 from hedge_fund.services.risk import assess_portfolio
+from hedge_fund.services.settle import SettleDeps, run_settle
 from hedge_fund.services.snapshots import LOOKBACK_ROWS, build_snapshot, calendar_window
 from tests.cycle_world import (
     AS_OF,
@@ -69,11 +73,14 @@ from tests.fakes import (
     FakeMacroProvider,
     FakeProvider,
     InMemoryBreakerResetStore,
+    InMemoryFillStore,
     InMemoryReportStore,
+    InMemorySettlementStore,
     InMemorySnapshotStore,
     ScriptedApprovalGate,
     ScriptedBroker,
     ScriptedResearcher,
+    StaticOpeningBalance,
     not_found,
 )
 
@@ -312,6 +319,18 @@ def test_a_terminal_latch_marks_the_flatten_report() -> None:
     assert report.terminal is True
 
 
+def test_a_same_date_read_with_higher_equity_does_not_erase_a_terminal_trip() -> None:
+    dip = (
+        dataclasses.replace(  # 21% under yesterday's, read at 12:00 UTC; the cycle reads 1,000,000
+            _read(AS_OF, 790_000.0), observed_at=datetime(2026, 9, 30, 12, 0, tzinfo=UTC)
+        )
+    )
+    store = InMemorySnapshotStore([_read(AS_OF - timedelta(days=1), 1_000_000.0), dip])
+    report = _run(World(snapshot_store=store))
+    assert report.outcome is CycleOutcome.HALTED_COOLDOWN
+    assert report.terminal is True
+
+
 def test_an_ordinary_cooldown_is_not_marked_terminal() -> None:
     reads = [_read(AS_OF - timedelta(days=2), 1_090_000.0), _read(AS_OF - timedelta(1), EQUITY)]
     report = _run(World(snapshot_store=InMemorySnapshotStore(reads)))
@@ -452,6 +471,16 @@ def test_a_closed_window_holds_the_flatten_for_the_next_cycle() -> None:
     assert report.plan is None  # the window is checked before any price is fetched
     assert world.broker.submitted == []
     assert world.prices.closes_calls == []
+
+
+def test_a_window_that_closes_during_the_flatten_prep_holds_the_flatten() -> None:
+    world = _latched()
+    # the first window check (call 3) passes; the re-check before _execute sees the session
+    report = _run(world, now=Clock(EVENING, EVENING, EVENING, SESSION))
+    assert report.outcome is CycleOutcome.HALTED_COOLDOWN
+    assert (report.failed_stage, report.error, report.execution) == (None, None, None)
+    assert report.plan is not None  # prices were fetched and the plan built before the re-check
+    assert world.broker.submitted == []
 
 
 def test_a_closed_window_defers_the_flatten_even_without_a_held_price() -> None:
@@ -1353,6 +1382,103 @@ def test_an_unpreparable_plan_records_no_ids(monkeypatch: pytest.MonkeyPatch) ->
     assert (report.execution_interrupted, report.planned_client_order_ids) == (True, ())
 
 
+def _flip_book() -> TargetPortfolio:
+    """Tech and Health each long one name and short another: every sector nets to zero."""
+    positions = tuple(
+        Position(
+            ticker=ticker,
+            sector=sector,
+            side=Side.LONG if weight > 0 else Side.SHORT,
+            weight=weight,
+            alpha=0.0,
+            beta=0.0,
+        )
+        for ticker, sector, weight in (
+            ("T0", "Tech", 0.06),
+            ("T1", "Tech", -0.06),
+            ("H0", "Health", 0.05),
+            ("H1", "Health", -0.05),
+        )
+    )
+    return TargetPortfolio(
+        as_of=AS_OF,
+        positions=positions,
+        excluded={},
+        gross=0.22,
+        net=0.0,
+        beta=0.0,
+        expected_vol=0.0,
+    )
+
+
+def _flip_world(monkeypatch: pytest.MonkeyPatch, holdings: tuple[Holding, ...]) -> World:
+    monkeypatch.setattr(cycle, "build_portfolio", lambda *args, **kwargs: _flip_book())
+    limits = dataclasses.replace(LOOSE_LIMITS, sector_net=0.04)
+    params = _params(fit_to_limits=False, limits=limits)
+    return World(params=params, broker=ScriptedBroker(holdings=holdings))
+
+
+def test_a_book_with_no_flip_is_approved_on_the_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    world = _flip_world(monkeypatch, ())
+    report = _run(world)
+    assert report.outcome is CycleOutcome.SUBMITTED
+    assert report.verdict is not None
+    assert report.verdict.approved
+
+
+def test_two_flips_whose_deferral_leaves_a_sector_net_above_the_cap_are_vetoed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # T1 and H1 are held long and targeted short: their open legs are deferred, so the book
+    # that results holds only T0 (+0.06 Tech) and H0 (+0.05 Health), over the 0.04 cap.
+    world = _flip_world(monkeypatch, (Holding(ticker="H1", shares=100), Holding("T1", 100)))
+    report = _run(world)
+    assert report.outcome is CycleOutcome.BLOCKED
+    assert report.verdict is not None
+    assert not report.verdict.approved
+    assert {"sector_net:Health", "sector_net:Tech"} <= {v.check for v in report.verdict.violations}
+    assert report.plan is not None
+    assert (report.plan.orders, report.plan.blocked) == ((), "veto")
+    assert world.broker.submitted == []
+
+
+def test_a_post_deferral_book_is_checked_against_the_exposure_caps_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # the flips leave Tech +0.06, Health +0.05 and net +0.11: within these exposure caps. Only
+    # the target goes through the factor model (name_risk, vol, ...), never the resulting book
+    calls: list[TargetPortfolio] = []
+    real = cycle.assess_portfolio
+
+    def spy(target: TargetPortfolio, *args: Any, **kwargs: Any) -> Any:
+        calls.append(target)
+        return real(target, *args, **kwargs)
+
+    monkeypatch.setattr(cycle, "assess_portfolio", spy)
+    world = _flip_world(monkeypatch, (Holding(ticker="H1", shares=100), Holding("T1", 100)))
+    limits = dataclasses.replace(LOOSE_LIMITS, sector_net=0.07, net=0.2)
+    world.params = _params(fit_to_limits=False, limits=limits)
+    assert _run(world).outcome is CycleOutcome.SUBMITTED
+    assert len(calls) == 1
+
+
+def test_a_vetoed_target_is_not_assessed_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[TargetPortfolio] = []
+    real = cycle.assess_portfolio
+
+    def spy(target: TargetPortfolio, *args: Any, **kwargs: Any) -> Any:
+        calls.append(target)
+        return real(target, *args, **kwargs)
+
+    monkeypatch.setattr(cycle, "assess_portfolio", spy)
+    world = _flip_world(monkeypatch, (Holding(ticker="T1", shares=100),))
+    world.params = _params(
+        fit_to_limits=False, limits=dataclasses.replace(LOOSE_LIMITS, gross=0.1)
+    )  # the target itself breaks the gross limit
+    assert _run(world).outcome is CycleOutcome.BLOCKED
+    assert len(calls) == 1
+
+
 def test_a_failing_gate_is_an_approval_error() -> None:
     world = World(gate=ScriptedApprovalGate([]))  # raises: out of answers
     with pytest.raises(AssertionError, match="out of answers"):
@@ -1430,6 +1556,27 @@ def test_orders_still_queued_from_the_evening_cycle_block_the_morning_one() -> N
     assert sorted(world.broker.looked_up) == listed
 
 
+UNREADABLE = {"2026-09-29_220000.json": "JSONDecodeError: Expecting value"}
+
+
+def test_an_unreadable_earlier_report_refuses_the_cycle_before_any_broker_call() -> None:
+    world = World()
+    world.report_store.unreadable.update(UNREADABLE)
+    message = str(_refused(world))
+    assert "2026-09-29_220000.json" in message
+    assert "unreadable" in message
+    assert world.broker.looked_up == []
+
+
+def test_an_unreadable_earlier_report_refuses_the_flatten_too() -> None:
+    world = _latched()
+    world.report_store.unreadable.update(UNREADABLE)
+    with pytest.raises(PendingOrdersError, match=re.escape("2026-09-29_220000.json")):
+        _run(world)
+    assert world.broker.submitted == []
+    assert world.broker.looked_up == []
+
+
 @pytest.mark.parametrize(
     "state",
     [
@@ -1449,11 +1596,59 @@ def test_earlier_orders_that_are_final_do_not_block(state: OrderState) -> None:
     assert sorted(world.broker.looked_up) == sorted(ids)
 
 
-def test_an_earlier_report_past_its_fill_deadline_is_not_looked_up() -> None:
+def test_an_order_still_pending_after_its_fill_deadline_blocks_the_next_cycle() -> None:
+    world = World()
+    ids = _earlier_cycle(world)  # its nominal deadline is Wed 16:00 ET: a holiday can outlast it
+    _open_at_broker(world, ids)
+    message = str(_refused(world, now=EVENING))  # Wed 18:00 EDT
+    assert message.startswith("6 order(s) from an earlier cycle are still open")
+    assert sorted(world.broker.looked_up) == sorted(ids)
+
+
+def test_an_order_still_pending_after_its_fill_deadline_blocks_the_breaker_flatten() -> None:
     world = World()
     ids = _earlier_cycle(world)
     _open_at_broker(world, ids)
-    assert _run(world, now=Clock(EVENING)).outcome is CycleOutcome.SUBMITTED  # Wed 18:00 EDT
+    world.snapshot_store = _latched_store()
+    world.broker.holdings = LONG_SHORT
+    assert _run(world, now=Clock(EVENING)).outcome is CycleOutcome.HALTED_COOLDOWN
+    assert world.broker.submitted == []
+    assert sorted(world.broker.looked_up) == sorted(ids)
+
+
+def test_a_final_order_past_its_fill_deadline_is_looked_up_and_does_not_block() -> None:
+    world = World()
+    ids = _earlier_cycle(world)
+    _open_at_broker(world, ids, OrderState.FILLED)
+    assert _run(world, now=Clock(EVENING)).outcome is CycleOutcome.SUBMITTED
+    assert sorted(world.broker.looked_up) == sorted(ids)
+
+
+def test_an_order_with_a_recorded_fill_is_not_looked_up() -> None:
+    world = World()
+    ids = _earlier_cycle(world)
+    _open_at_broker(world, ids)
+    [report] = world.report_store.saved
+    assert report.execution is not None
+    world.fills = InMemoryFillStore(
+        [
+            Fill(
+                client_order_id=result.request.client_order_id,
+                broker_order_id=None,
+                cycle_as_of=PRIOR_AS_OF,
+                ticker=result.request.order.ticker,
+                action=result.request.order.action,
+                requested_shares=result.request.order.shares,
+                filled_shares=0,
+                avg_price=None,
+                filled_at=None,
+                status=FillStatus.NOT_SUBMITTED,
+                recorded_at=EVENING,
+            )
+            for result in report.execution.results
+        ]
+    )
+    assert _run(world, now=Clock(EVENING)).outcome is CycleOutcome.SUBMITTED
     assert world.broker.looked_up == []
 
 
@@ -1550,6 +1745,157 @@ def test_a_plan_that_would_submit_nothing_is_not_checked(
         world.researcher = changes["researcher"]
     assert _run(world, now=Clock(MORNING)).outcome is outcome
     assert world.broker.looked_up == []
+
+
+# --- the intent record written before the first order is sent -------------------------------
+
+
+def _prior_held_ids() -> list[str]:
+    """The ids of a cycle for PRIOR_AS_OF over a book holding HELD (from one dry run)."""
+    dry = _run(
+        World(broker=ScriptedBroker(holdings=HELD)),
+        options=DRY,
+        as_of=PRIOR_AS_OF,
+        today=AS_OF,
+        now=Clock(PRIOR_AT),
+    )
+    return _ids(dry.plan)
+
+
+def _killed_after_the_first_post() -> tuple[World, list[str]]:
+    """A prior cycle whose process dies after its first post: the report store then refuses
+    every ``save``, so only the intent can have been written."""
+    ids = _prior_held_ids()
+    world = World(broker=ScriptedBroker({ids[1]: KeyboardInterrupt()}, holdings=HELD))
+    world.report_store.fail = OSError("the process is dead")
+    with pytest.raises(KeyboardInterrupt):
+        _run(world, as_of=PRIOR_AS_OF, today=AS_OF, now=Clock(PRIOR_AT))
+    assert world.report_store.saved == []
+    assert world.broker.submitted == ids[:2]
+    world.report_store.fail = None
+    world.broker.submitted.clear()
+    world.gate = ScriptedApprovalGate([True])
+    return world, ids
+
+
+def test_a_hard_kill_after_the_first_post_leaves_an_intent_the_next_cycle_refuses_on() -> None:
+    world, ids = _killed_after_the_first_post()
+    [intent] = world.report_store.intents
+    assert intent.planned_client_order_ids == tuple(ids)
+    assert (intent.outcome, intent.execution_interrupted) == (CycleOutcome.INTERRUPTED, True)
+    _open_at_broker(world, ids[:1])
+    message = str(_refused(world))
+    assert message.startswith(f"{len(ids)} order(s) from an earlier cycle are still open")
+    assert ids[0] in message
+    assert sorted(world.broker.looked_up) == sorted(ids)
+
+
+def test_settle_reconciles_an_intent_left_by_a_hard_kill_once_the_order_fills() -> None:
+    world, ids = _killed_after_the_first_post()
+    [intent] = world.report_store.intents
+    assert intent.plan is not None
+    first = intent.plan.orders[0]
+    assert ids[0].startswith(f"hf-{PRIOR_AS_OF}-{first.ticker}-")
+    world.broker.orders = {
+        ids[0]: OrderStatus(
+            client_order_id=ids[0],
+            state=OrderState.FILLED,
+            broker_order_id=f"b-{ids[0]}",
+            ticker=first.ticker,
+            side="sell",
+            filled_shares=Decimal(first.shares),
+            avg_price=first.ref_price,
+            filled_at=datetime(2026, 9, 30, 13, 30, tzinfo=UTC),
+            broker_state="filled",
+        )
+    }
+    fills = InMemoryFillStore()
+    deps = SettleDeps(
+        broker=world.broker,
+        prices=world.prices,
+        cycle_reports=world.report_store,
+        fills=fills,
+        opening=StaticOpeningBalance(),
+        report_store=InMemorySettlementStore(),
+    )
+    report = run_settle(deps, as_of=AS_OF, today=AS_OF, now=Clock(EVENING))
+    by_id = {fill.client_order_id: fill.status for fill in fills.saved}
+    assert by_id[ids[0]] is FillStatus.FILLED  # the posted order is reconciled
+    assert set(by_id) == set(ids)  # every planned id was looked up and settled
+    assert all(by_id[cid] is FillStatus.NOT_SUBMITTED for cid in ids[1:])
+    assert {fill.client_order_id for fill in report.new_fills} == set(ids)
+    assert report.unsettled == ()
+
+
+def test_a_hard_kill_intent_blocks_the_breaker_flatten_too() -> None:
+    world, ids = _killed_after_the_first_post()
+    _open_at_broker(world, ids[:1])
+    world.broker.holdings = LONG_SHORT
+    flatten = _latched(report_store=world.report_store, broker=world.broker)
+    assert _run(flatten, now=Clock(MORNING)).outcome is CycleOutcome.HALTED_COOLDOWN
+    assert flatten.broker.submitted == []
+
+
+def test_a_failing_intent_save_sends_nothing() -> None:
+    world = World(broker=ScriptedBroker(holdings=HELD))
+    world.report_store.intent_fail = OSError("disk full")
+    with pytest.raises(OSError, match="disk full"):
+        _run(world)
+    assert world.broker.submitted == []
+    [report] = world.report_store.saved
+    assert (report.outcome, report.failed_stage) == (CycleOutcome.ERROR, "execution")
+    assert world.report_store.intents == []
+
+
+def test_the_final_report_replaces_the_intent() -> None:
+    world = World(broker=ScriptedBroker(holdings=HELD))
+    report = _run(world)
+    assert report.outcome is CycleOutcome.SUBMITTED
+    assert world.report_store.intents == []
+    assert world.report_store.load_all().reports == (report,)
+
+
+def test_the_error_report_replaces_the_intent() -> None:
+    ids = _held_ids()
+    world = World(broker=ScriptedBroker({ids[0]: RuntimeError("down")}, holdings=HELD))
+    with pytest.raises(RuntimeError, match="down"):
+        _run(world)
+    assert world.report_store.intents == []
+    assert len(world.report_store.saved) == 1
+
+
+def test_a_failed_discard_leaves_a_stale_intent_the_final_report_hides() -> None:
+    world = World(broker=ScriptedBroker(holdings=HELD))
+    world.report_store.discard_fail = OSError("busy")
+    report = _run(world)
+    assert len(world.report_store.intents) == 1
+    assert world.report_store.load_all().reports == (report,)
+
+
+def test_a_final_report_that_cannot_be_saved_keeps_the_intent_for_the_next_cycle() -> None:
+    world = World(broker=ScriptedBroker(holdings=HELD))
+    world.report_store.fail = OSError("disk full")
+    with pytest.raises(ReportSaveError):
+        _run(world, as_of=PRIOR_AS_OF, today=AS_OF, now=Clock(PRIOR_AT))
+    ids = world.broker.submitted[:]
+    world.broker.submitted.clear()
+    assert len(world.report_store.intents) == 1
+    world.report_store.fail = None
+    world.gate = ScriptedApprovalGate([True])
+    _open_at_broker(world, ids)
+    assert str(_refused(world)).startswith(f"{len(ids)} order(s) from an earlier cycle")
+
+
+def test_an_intent_whose_ids_are_the_new_plans_own_keeps_the_duplicate_path() -> None:
+    world = World(broker=ScriptedBroker(holdings=HELD))
+    world.report_store.fail = OSError("disk full")
+    with pytest.raises(ReportSaveError):
+        _run(world)
+    world.report_store.fail = None
+    world.broker.submitted.clear()
+    world.gate = ScriptedApprovalGate([True])
+    assert _run(world, now=Clock(EVENING + timedelta(minutes=5))).outcome is CycleOutcome.SUBMITTED
+    assert world.broker.submitted == list(_held_ids())
 
 
 # --- submission predicates: what the raising checks test, without raising ------------------

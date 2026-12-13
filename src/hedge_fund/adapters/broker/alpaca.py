@@ -74,6 +74,8 @@ class AlpacaPaperBroker:
 
     Keys come from the arguments or APCA_API_KEY_ID / APCA_API_SECRET_KEY and are sent as
     the APCA-API-KEY-ID / APCA-API-SECRET-KEY headers. Every failure raises BrokerError.
+    Redirects are never followed (the keys and the order body would go to the new host), so
+    a 3xx answer is an unexpected status and raises BrokerError.
     """
 
     def __init__(
@@ -112,7 +114,24 @@ class AlpacaPaperBroker:
             raise BrokerError(f"{what}: equity {equity!r} is not a number") from exc
         if not math.isfinite(value):
             raise BrokerError(f"{what}: equity {equity!r} is not finite")
-        return Account(equity=value)
+        account_id = body.get("id")
+        return Account(
+            equity=value,
+            account_id=account_id if isinstance(account_id, str) and account_id else None,
+        )
+
+    def open_order_count(self) -> int:
+        """How many orders are open (Alpaca's ``status=open``, up to 500); BrokerError when
+        the body is not an array."""
+        response = self._get_response(
+            ORDERS_PATH, {"status": "open", "limit": "500", "nested": "false"}
+        )
+        if response.status_code != 200:
+            raise BrokerError(f"GET {ORDERS_PATH}: HTTP {response.status_code}")
+        body = _json(response, f"GET {ORDERS_PATH}")
+        if not isinstance(body, list):
+            raise BrokerError(f"GET {ORDERS_PATH}: body is not an array")
+        return len(body)
 
     def positions(self) -> tuple[Holding, ...]:
         """Signed whole-share holdings sorted by ticker, one per ticker, none with zero shares.
@@ -155,7 +174,11 @@ class AlpacaPaperBroker:
         response = self._call(
             what,
             lambda: self._post(
-                BASE_URL + ORDERS_PATH, headers=self._headers, json=body, timeout=REQUEST_TIMEOUT
+                BASE_URL + ORDERS_PATH,
+                headers=self._headers,
+                json=body,
+                timeout=REQUEST_TIMEOUT,
+                allow_redirects=False,
             ),
         )
         status = response.status_code
@@ -203,8 +226,9 @@ class AlpacaPaperBroker:
     def _resolve_422(self, request: OrderRequest, reason: str) -> SubmitResult:
         """Alpaca does not document its duplicate-id response, so look the id up.
 
-        Found and live or filled -> DUPLICATE. Found but canceled, expired or rejected ->
-        REJECTED (the id is used up and nothing is live; 6d reconciles). 404 -> REJECTED with
+        Found and live or filled -> DUPLICATE. Found but canceled, expired or rejected with
+        nothing filled -> REJECTED (the id is used up and nothing is live; 6d reconciles); with
+        shares filled -> DUPLICATE, so settle reconciles the fill. 404 -> REJECTED with
         the 422's ``reason``. Any other status or a malformed order raises BrokerError.
         """
         what = f"GET {LOOKUP_PATH}"
@@ -215,8 +239,10 @@ class AlpacaPaperBroker:
             return _result(request, SubmitStatus.REJECTED, reason=reason)
         if status != 200:
             raise BrokerError(f"{what}: HTTP {status}")
-        order_id, order_status = _existing_order(_json(response, what), client_order_id, what)
-        if order_status in _DEAD_STATUSES:
+        order_id, order_status, filled = _existing_order(
+            _json(response, what), client_order_id, what
+        )
+        if order_status in _DEAD_STATUSES and filled == 0:
             return _result(request, SubmitStatus.REJECTED, reason=f"existing order {order_status}")
         return _result(request, SubmitStatus.DUPLICATE, broker_order_id=order_id)
 
@@ -231,7 +257,11 @@ class AlpacaPaperBroker:
         return self._call(
             f"GET {path}",
             lambda: self._get(
-                BASE_URL + path, headers=self._headers, params=params, timeout=REQUEST_TIMEOUT
+                BASE_URL + path,
+                headers=self._headers,
+                params=params,
+                timeout=REQUEST_TIMEOUT,
+                allow_redirects=False,
             ),
         )
 
@@ -325,14 +355,17 @@ def _order_id(body: Any, what: str) -> str:
     return order_id
 
 
-def _existing_order(body: Any, client_order_id: str, what: str) -> tuple[str, str]:
-    """(id, status) of the looked-up order, which must carry ``client_order_id``."""
+def _existing_order(body: Any, client_order_id: str, what: str) -> tuple[str, str, Decimal]:
+    """(id, status, filled_qty) of the looked-up order, which must carry ``client_order_id``.
+
+    ``filled_qty`` defaults to 0 when absent; a present one must be a finite, non-negative count.
+    """
     if not isinstance(body, dict) or body.get("client_order_id") != client_order_id:
         raise BrokerError(f"{what}: response is not the order {client_order_id!r}")
     order_id, status = body.get("id"), body.get("status")
     if not isinstance(order_id, str) or not order_id or not isinstance(status, str):
         raise BrokerError(f"{what}: order {client_order_id!r} lacks an id or a status")
-    return order_id, status
+    return order_id, status, _filled_qty(body.get("filled_qty", "0"), what)
 
 
 def _order_status(body: Any, client_order_id: str) -> OrderStatus:

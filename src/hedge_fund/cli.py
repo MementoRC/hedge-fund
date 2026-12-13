@@ -242,12 +242,16 @@ STATE_DIR_ENV = "HEDGE_FUND_STATE_DIR"
 def state_dir() -> Path:
     """The per-user state directory, outside every data root: ``$HEDGE_FUND_STATE_DIR``, else
     ``$XDG_STATE_HOME/hedge-fund``, else ``~/.local/state/hedge-fund``. The per-account cycle
-    locks live in its ``locks`` directory."""
+    locks live in its ``locks`` directory. A relative ``$HEDGE_FUND_STATE_DIR`` raises ValueError
+    (two working directories would lock different files); a relative ``$XDG_STATE_HOME`` is
+    ignored, as the XDG specification says."""
     injected = os.environ.get(STATE_DIR_ENV)
     if injected:
+        if not Path(injected).is_absolute():
+            raise ValueError(f"{STATE_DIR_ENV} must be an absolute path, got {injected!r}")
         return Path(injected)
     xdg = os.environ.get("XDG_STATE_HOME")
-    base = Path(xdg) if xdg else Path.home() / ".local" / "state"
+    base = Path(xdg) if xdg and Path(xdg).is_absolute() else Path.home() / ".local" / "state"
     return base / "hedge-fund"
 
 

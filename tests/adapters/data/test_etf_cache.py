@@ -50,17 +50,25 @@ def test_the_refetch_and_write_run_under_the_cache_directory_lock(tmp_path):
 def test_a_second_writer_on_the_same_cache_waits_for_the_first(tmp_path):
     cache_dir = tmp_path / "etf"
     cache_dir.mkdir()
-    done = threading.Event()
+    started, fetching, done = threading.Event(), threading.Event(), threading.Event()
+
+    class Signalling(FakeEtfBars):
+        def bars(self, tickers, start, end):
+            fetching.set()  # only reached once the cache lock is taken
+            return super().bars(tickers, start, end)
 
     def second() -> None:
-        _cache(FakeEtfBars(DATA), tmp_path).bars(["SPY"], date(2024, 1, 1), date(2024, 3, 29))
+        started.set()
+        _cache(Signalling(DATA), tmp_path).bars(["SPY"], date(2024, 1, 1), date(2024, 3, 29))
         done.set()
 
     with (cache_dir / ".lock").open("a") as first:
         fcntl.flock(first, fcntl.LOCK_EX)
         worker = threading.Thread(target=second)
         worker.start()
-        assert not done.wait(0.3)  # blocked behind the first writer
+        assert started.wait(10)  # the worker is running and about to call the cache
+        assert not fetching.wait(0.3)  # blocked behind the first writer
+        assert not done.is_set()
         assert not (cache_dir / "coverage.json").exists()
     worker.join(timeout=10)  # the first writer's handle closed: its lock is released
 

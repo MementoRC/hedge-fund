@@ -65,15 +65,24 @@ class JsonCycleReportStore:
         """
         reports: list[CycleReport] = []
         unreadable: dict[str, str] = {}
+        intents: dict[str, CycleReport] = {}
+        finals: dict[str, CycleReport] = {}
         for path in sorted(self._dir.glob("*.json")):
-            if (
-                path.name.endswith(INTENT_SUFFIX)
-                and path.with_name(path.name.removesuffix(INTENT_SUFFIX) + ".json").exists()
-            ):
-                continue  # the run's own report exists: the intent is redundant
             try:
-                reports.append(decode_report(json.loads(path.read_text(encoding="utf-8"))))
+                report = decode_report(json.loads(path.read_text(encoding="utf-8")))
             except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
                 unreadable[path.name] = f"{type(exc).__name__}: {exc}"
+                continue
+            if path.name.endswith(INTENT_SUFFIX):
+                intents[path.name.removesuffix(INTENT_SUFFIX)] = report
+            else:
+                finals[path.name.removesuffix(".json")] = report
+        reports.extend(finals.values())
+        for stem, intent in intents.items():
+            # redundant only when its own final report decodes: an unreadable file, or a
+            # dry run that took the same name, does not replace the live run's intent
+            final = finals.get(stem)
+            if final is None or final.dry_run != intent.dry_run:
+                reports.append(intent)
         reports.sort(key=lambda report: report.started_at)
         return ReportLoad(reports=tuple(reports), unreadable=unreadable)

@@ -511,6 +511,24 @@ def test_an_intent_whose_final_report_exists_is_dropped_on_load(tmp_path: Path) 
     assert load.unreadable == {}
 
 
+def test_an_intent_is_kept_when_its_final_report_is_unreadable(tmp_path: Path) -> None:
+    store = JsonCycleReportStore(tmp_path)
+    intent = dataclasses.replace(REPORT, verdict=None, execution_interrupted=True)
+    store.save_intent(intent)
+    (tmp_path / "runs" / "2026-09-30_220509.json").write_text("{", encoding="utf-8")
+    load = store.load_all()
+    assert load.reports == (intent,)
+    assert list(load.unreadable) == ["2026-09-30_220509.json"]
+
+
+def test_an_intent_is_kept_when_the_same_name_report_is_a_dry_run(tmp_path: Path) -> None:
+    store = JsonCycleReportStore(tmp_path)
+    intent = dataclasses.replace(REPORT, verdict=None, dry_run=False, execution_interrupted=True)
+    store.save_intent(intent)
+    store.save(dataclasses.replace(intent, dry_run=True, execution_interrupted=False))
+    assert intent in store.load_all().reports
+
+
 def test_discarding_an_intent_removes_it_and_tolerates_a_missing_one(tmp_path: Path) -> None:
     store = JsonCycleReportStore(tmp_path)
     intent = dataclasses.replace(REPORT, verdict=None)

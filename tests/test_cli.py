@@ -651,6 +651,18 @@ def test_the_state_dir_is_injectable_then_xdg_then_the_home_default(
     assert cli.state_dir() == tmp_path / "injected"
 
 
+def test_a_relative_state_dir_is_refused_and_a_relative_xdg_home_ignored(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("HEDGE_FUND_STATE_DIR", raising=False)
+    monkeypatch.setenv("XDG_STATE_HOME", "relative/state")
+    assert cli.state_dir() == tmp_path / "home" / ".local" / "state" / "hedge-fund"
+    monkeypatch.setenv("HEDGE_FUND_STATE_DIR", "relative/injected")
+    with pytest.raises(ValueError, match="absolute"):
+        cli.state_dir()
+
+
 @pytest.mark.usefixtures("credentials")
 def test_build_deps_locks_per_account_under_the_state_dir_and_adopts_under_the_root(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path

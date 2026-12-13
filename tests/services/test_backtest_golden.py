@@ -45,13 +45,13 @@ runner = CliRunner()
 
 # Regression goldens (generated once; see the module docstring).
 GOLDEN_NAV_SECOND = 100311.7017793553
-GOLDEN_FINAL_EQUITY = 100839.37453587537
-GOLDEN_FINAL_CASH = 88487.25989287537
-GOLDEN_TOTAL_RETURN = 0.008393745358753701
+GOLDEN_FINAL_EQUITY = 101708.42074991656
+GOLDEN_FINAL_CASH = 100652.67526191656
+GOLDEN_TOTAL_RETURN = 0.017084207499165727
 GOLDEN_BENCHMARK_RETURN = 0.14126923607428887
-GOLDEN_TRADED_NOTIONAL = 149744.7725931205
-GOLDEN_SLIPPAGE = 74.8723729085
-GOLDEN_BORROW = 37.42985621620548
+GOLDEN_TRADED_NOTIONAL = 248124.5849376615
+GOLDEN_SLIPPAGE = 124.0653321305
+GOLDEN_BORROW = 35.020445953
 GOLDEN_STORE_DIGEST = "c0ec0000e6bfd250b38fb8b17cd1e781fd313e23ec6c506c0f23d7ad98e7a3e6"
 GOLDEN_RUN_ID = "2024-01-10_2024-03-08_d3dbc013de41"
 GOLDEN_FIRST_ORDERS = {
@@ -73,23 +73,17 @@ GOLDEN_FIRST_ORDERS = {
     "CH5": ("buy", 62),
     "CH6": ("buy", 50),
 }
-GOLDEN_FINAL_POSITIONS = {  # the first cycle's book, AE1 after its 2-for-1 split
-    "AE1": -40,
-    "AE2": -56,
-    "AE3": 78,
-    "AE4": -39,
-    "AE5": 47,
-    "AE6": 75,
-    "BT2": -54,
-    "BT3": 96,
-    "BT4": 58,
-    "BT5": -60,
-    "CH1": -63,
-    "CH2": -41,
-    "CH3": 60,
-    "CH4": -47,
-    "CH5": 62,
-    "CH6": 50,
+GOLDEN_FINAL_POSITIONS = {
+    "AE1": -75,
+    "AE2": -52,
+    "AE3": 67,
+    "AE5": 43,
+    "BT5": -38,
+    "BT6": 45,
+    "CH1": -60,
+    "CH2": -62,
+    "CH3": 53,
+    "CH6": 30,
 }
 GOLDEN_EVENTS = [
     (date(2024, 2, 14), "split", "AE1", -20),
@@ -186,7 +180,7 @@ def test_one_cycle_per_month_and_one_snapshot_per_day(api: Replay) -> None:
     assert [p.date for p in load_nav_history(store, as_of=END)] == days
 
 
-def test_no_cycle_failed_or_found_orders_pending_and_the_second_was_vetoed_on_its_resulting_book(
+def test_no_cycle_failed_or_found_orders_pending_and_the_second_was_scaled_down(
     api: Replay,
 ) -> None:
     for cycle in api.cycles:
@@ -197,18 +191,14 @@ def test_no_cycle_failed_or_found_orders_pending_and_the_second_was_vetoed_on_it
     first, second = api.cycles
     assert first.outcome is CycleOutcome.SUBMITTED
     # the macro factors reshuffle the second shortlist: CH1's share of total variance is over
-    # name_risk, which the pre-check clips (that is all it takes: no vol scaling), so the
-    # target passes. Its flips AE4, BT3, BT4 and CH4 defer their open legs, though, and the
-    # book that results without them has AE1 and CH1 over name_risk: the veto blocks the cycle
-    assert second.outcome is CycleOutcome.BLOCKED
+    # name_risk, which the veto blocked before the scale-down; the pre-check now clips CH1
+    # (that is all it takes: no vol scaling) and the risk check approves the book
+    assert second.outcome is CycleOutcome.SUBMITTED
     assert second.verdict is not None
-    assert [v.check for v in second.verdict.violations] == ["name_risk:AE1", "name_risk:CH1"]
+    assert second.verdict.violations == ()
     assert second.risk_fit == RiskFit(scale=1.0, clipped=("CH1",), fits=True)
     assert first.risk_fit == RiskFit(scale=1.0, clipped=(), fits=True)
-    assert dict(api.report.metrics.honesty.outcomes) == {
-        CycleOutcome.SUBMITTED.value: 1,
-        CycleOutcome.BLOCKED.value: 1,
-    }
+    assert dict(api.report.metrics.honesty.outcomes) == {CycleOutcome.SUBMITTED.value: 2}
 
 
 def test_every_submitted_order_reached_the_broker(api: Replay) -> None:
@@ -228,7 +218,7 @@ def test_every_submitted_order_reached_the_broker(api: Replay) -> None:
         assert {r.status for r in results} <= {SubmitStatus.ACCEPTED, SubmitStatus.DEFERRED}
     assert accepted
     assert set(api.broker.orders) == accepted
-    assert deferred == [set()]  # the second cycle is vetoed on the book its flips would leave
+    assert deferred == [set(), {"AE4", "BT3", "BT4", "CH4"}]  # the second cycle now trades
 
 
 def test_split_dividend_and_delisting_each_produced_their_event(api: Replay) -> None:
@@ -331,7 +321,8 @@ def test_golden_nav_orders_positions_and_metrics(api: Replay) -> None:
     assert {o.ticker: (o.action.value, o.shares) for o in first.orders} == GOLDEN_FIRST_ORDERS
     second = api.cycles[1].plan
     assert second is not None
-    assert (second.blocked, second.orders) == ("veto", ())  # the veto on the resulting book
+    assert second.blocked is None
+    assert second.orders  # the scale-down lets the second cycle trade
     assert {h.ticker: h.shares for h in api.broker.positions()} == GOLDEN_FINAL_POSITIONS
     assert api.broker.cash == pytest.approx(GOLDEN_FINAL_CASH, rel=1e-9)
     metrics = api.report.metrics

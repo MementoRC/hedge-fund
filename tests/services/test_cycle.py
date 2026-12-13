@@ -8,6 +8,7 @@ import math
 import re
 from collections.abc import Callable, Sequence
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from fractions import Fraction
 from typing import Any, NoReturn
 
@@ -48,6 +49,7 @@ from hedge_fund.services.cycle import (
 )
 from hedge_fund.services.portfolio import build_portfolio, fetch_benchmark
 from hedge_fund.services.risk import assess_portfolio
+from hedge_fund.services.settle import SettleDeps, run_settle
 from hedge_fund.services.snapshots import LOOKBACK_ROWS, build_snapshot, calendar_window
 from tests.cycle_world import (
     AS_OF,
@@ -73,10 +75,12 @@ from tests.fakes import (
     InMemoryBreakerResetStore,
     InMemoryFillStore,
     InMemoryReportStore,
+    InMemorySettlementStore,
     InMemorySnapshotStore,
     ScriptedApprovalGate,
     ScriptedBroker,
     ScriptedResearcher,
+    StaticOpeningBalance,
     not_found,
 )
 
@@ -1438,6 +1442,26 @@ def test_two_flips_whose_deferral_leaves_a_sector_net_above_the_cap_are_vetoed(
     assert world.broker.submitted == []
 
 
+def test_a_post_deferral_book_is_checked_against_the_exposure_caps_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # the flips leave Tech +0.06, Health +0.05 and net +0.11: within these exposure caps. Only
+    # the target goes through the factor model (name_risk, vol, ...), never the resulting book
+    calls: list[TargetPortfolio] = []
+    real = cycle.assess_portfolio
+
+    def spy(target: TargetPortfolio, *args: Any, **kwargs: Any) -> Any:
+        calls.append(target)
+        return real(target, *args, **kwargs)
+
+    monkeypatch.setattr(cycle, "assess_portfolio", spy)
+    world = _flip_world(monkeypatch, (Holding(ticker="H1", shares=100), Holding("T1", 100)))
+    limits = dataclasses.replace(LOOSE_LIMITS, sector_net=0.07, net=0.2)
+    world.params = _params(fit_to_limits=False, limits=limits)
+    assert _run(world).outcome is CycleOutcome.SUBMITTED
+    assert len(calls) == 1
+
+
 def test_a_vetoed_target_is_not_assessed_again(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[TargetPortfolio] = []
     real = cycle.assess_portfolio
@@ -1764,6 +1788,43 @@ def test_a_hard_kill_after_the_first_post_leaves_an_intent_the_next_cycle_refuse
     assert message.startswith(f"{len(ids)} order(s) from an earlier cycle are still open")
     assert ids[0] in message
     assert sorted(world.broker.looked_up) == sorted(ids)
+
+
+def test_settle_reconciles_an_intent_left_by_a_hard_kill_once_the_order_fills() -> None:
+    world, ids = _killed_after_the_first_post()
+    [intent] = world.report_store.intents
+    assert intent.plan is not None
+    first = intent.plan.orders[0]
+    assert ids[0].startswith(f"hf-{PRIOR_AS_OF}-{first.ticker}-")
+    world.broker.orders = {
+        ids[0]: OrderStatus(
+            client_order_id=ids[0],
+            state=OrderState.FILLED,
+            broker_order_id=f"b-{ids[0]}",
+            ticker=first.ticker,
+            side="sell",
+            filled_shares=Decimal(first.shares),
+            avg_price=first.ref_price,
+            filled_at=datetime(2026, 9, 30, 13, 30, tzinfo=UTC),
+            broker_state="filled",
+        )
+    }
+    fills = InMemoryFillStore()
+    deps = SettleDeps(
+        broker=world.broker,
+        prices=world.prices,
+        cycle_reports=world.report_store,
+        fills=fills,
+        opening=StaticOpeningBalance(),
+        report_store=InMemorySettlementStore(),
+    )
+    report = run_settle(deps, as_of=AS_OF, today=AS_OF, now=Clock(EVENING))
+    by_id = {fill.client_order_id: fill.status for fill in fills.saved}
+    assert by_id[ids[0]] is FillStatus.FILLED  # the posted order is reconciled
+    assert set(by_id) == set(ids)  # every planned id was looked up and settled
+    assert all(by_id[cid] is FillStatus.NOT_SUBMITTED for cid in ids[1:])
+    assert {fill.client_order_id for fill in report.new_fills} == set(ids)
+    assert report.unsettled == ()
 
 
 def test_a_hard_kill_intent_blocks_the_breaker_flatten_too() -> None:

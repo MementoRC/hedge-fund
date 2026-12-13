@@ -11,7 +11,30 @@ from dataclasses import replace
 
 from hedge_fund.domain.orders import OrderPlan
 from hedge_fund.domain.portfolio import TargetPortfolio
+from hedge_fund.domain.risk import Violation
 from hedge_fund.engine.execution.prepare import prepare_submission
+from hedge_fund.engine.risk.limits import RiskLimits, check_exposures
+
+_EXPOSURE_CAPS = frozenset({"gross", "net"})
+
+
+def post_deferral_violations(
+    target: TargetPortfolio, plan: OrderPlan, limits: RiskLimits
+) -> list[Violation]:
+    """Exposure-cap breaches (``gross``, ``net``, ``sector_net:*``) of the book ``plan`` leaves.
+
+    ``[]`` when nothing is deferred: the target itself is checked against every limit
+    elsewhere. The other limits (per-name, beta, sector gross, vol, name_risk, factor share)
+    are not applied to the transient book that results before the deferred legs are sent.
+    """
+    book = resulting_book(target, plan)
+    if book is target:
+        return []
+    return [
+        violation
+        for violation in check_exposures(book, limits=limits)
+        if violation.check in _EXPOSURE_CAPS or violation.check.startswith("sector_net:")
+    ]
 
 
 def resulting_book(target: TargetPortfolio, plan: OrderPlan) -> TargetPortfolio:

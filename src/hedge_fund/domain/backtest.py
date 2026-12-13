@@ -226,12 +226,24 @@ class TradingCosts:
     borrow: float
 
 
+HALT_STREAK_RULE = 2  # current halt-streak counting rule; see ``Honesty.halt_streak_rule``
+LEGACY_HALT_STREAK_RULE = 1  # a report stored without a rule: flattens did not extend streaks
+
+
 @dataclass(frozen=True)
 class Honesty:
-    """What a backtest dropped, rejected, closed out or would have tripped.
+    """What a backtest dropped, rejected, closed out or tripped.
 
     Ticker counts are distinct tickers over the whole run. ``price_unresolved`` and
     ``rejects`` are keyed by reason; ``outcomes`` by ``CycleOutcome`` value.
+    ``daily_breaker_days`` are days the daily-loss breaker would trip; ``drawdown_breaker_days``
+    are days the drawdown latch was LATCHED. ``max_halt_streak`` is the longest observed run
+    of halted rebalances, ``halt_streak_limit`` the limit it was compared against; all three
+    halt fields are ``None`` for a report stored before they existed (unknown, not zero).
+    ``flatten_count`` and ``cooldown_cycles`` count FLATTENED_BREAKER and HALTED_COOLDOWN
+    cycles (0 for a report stored before them: no flatten existed then).
+    ``halt_streak_rule`` versions how the streak counted: 1 = flattens did not extend a streak,
+    2 = they do (``HALT_OUTCOMES``). A report stored without it is rule 1.
     """
 
     price_unresolved: Mapping[str, int]
@@ -242,6 +254,12 @@ class Honesty:
     daily_breaker_days: int
     drawdown_breaker_days: int
     outcomes: Mapping[str, int]
+    max_halt_streak: int | None = None
+    halt_streak_exceeded: bool | None = None
+    halt_streak_limit: int | None = None
+    flatten_count: int = 0
+    cooldown_cycles: int = 0
+    halt_streak_rule: int = HALT_STREAK_RULE
 
 
 @dataclass(frozen=True)
@@ -263,8 +281,9 @@ RESIDUAL_BIASES: tuple[str, ...] = (
     "be held a few extra days (late additions never look ahead).",
     "Ticker reuse not listed in the flagged-spans file may remain: a reused symbol can "
     "return another company's prices, CIK and facts.",
-    "With monthly rebalances the breakers act only on the one-day move at cycle time; "
-    "the would-trip breaker-day counts are the main evidence of breaker behaviour.",
+    "The breakers are checked only at cycle time (monthly rebalances in a backtest): a "
+    "drawdown flatten can land up to one rebalance period after the actual cross, and the "
+    "daily-loss breaker sees only the one-day move on the cycle date.",
 )
 
 

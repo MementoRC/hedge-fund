@@ -81,8 +81,37 @@ def test_atomic_create_writes_and_fsyncs_the_temp_file_then_the_directory(
     target = tmp_path / "nested" / "out.txt"
     _atomic.atomic_create(target, _write("hello"))
     assert target.read_text(encoding="utf-8") == "hello"
-    assert [is_dir for _, is_dir in seen] == [False, True]
+    assert [is_dir for _, is_dir in seen] == [True, False, True]  # tmp_path gained "nested"
     assert [p.name for p in target.parent.iterdir()] == ["out.txt"]
+
+
+def test_every_directory_that_gained_an_entry_from_mkdir_is_fsynced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    synced: list[Path] = []
+    real = _atomic._fsync
+    monkeypatch.setattr(_atomic, "_fsync", lambda path: (synced.append(path), real(path))[1])
+    (tmp_path / "a").mkdir()
+
+    atomic_write(tmp_path / "a" / "b" / "c" / "out.txt", _write("hello"))
+
+    # a gained b, b gained c, c gained the file; tmp_path gained nothing (a already existed)
+    assert tmp_path / "a" in synced
+    assert tmp_path / "a" / "b" in synced
+    assert tmp_path / "a" / "b" / "c" in synced
+    assert tmp_path not in synced
+
+
+def test_no_parent_is_fsynced_when_mkdir_creates_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    synced: list[Path] = []
+    real = _atomic._fsync
+    monkeypatch.setattr(_atomic, "_fsync", lambda path: (synced.append(path), real(path))[1])
+
+    atomic_write(tmp_path / "out.txt", _write("hello"))
+
+    assert synced[1:] == [tmp_path]  # after the temp file, only the target directory
 
 
 def test_atomic_create_refuses_an_existing_file_and_leaves_it_intact(tmp_path: Path) -> None:

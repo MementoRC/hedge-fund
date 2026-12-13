@@ -99,7 +99,7 @@ def test_save_rejects_a_non_finite_equity(tmp_path: Path) -> None:
 def test_package_exports() -> None:
     import hedge_fund.adapters.account as account
 
-    assert account.__all__ == ["JsonSnapshotStore"]
+    assert account.__all__ == ["JsonBreakerResetStore", "JsonSnapshotStore"]
     assert account.JsonSnapshotStore is JsonSnapshotStore
 
 

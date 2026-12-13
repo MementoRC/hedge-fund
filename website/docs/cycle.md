@@ -12,7 +12,7 @@ The cycle first checks its inputs. The date must be today or the previous weekda
 |---|---|---|
 | 1 | `account` | Read the account from the broker: equity and holdings. Unless this is a dry run, save the snapshot. |
 | 2 | `nav` | Rebuild the net asset value history from the saved snapshots plus the one just read. |
-| 3 | `preflight` | Check the circuit breakers on that history. If the day's loss is 2.5% or more, or the drawdown is 8% or more, the cycle ends here as `halted-preflight`. |
+| 3 | `preflight` | Check the circuit breakers on that history. If the day's loss is 2.5% or more, the cycle ends here as `halted-preflight`. A drawdown of 8% or more latches the drawdown breaker instead: the cycle skips stages 4 to 14 and the risk engine closes every held position itself, with no planning, no research and no approval (`flattened-breaker`). Once the book is flat the cycle ends as `halted-cooldown` until the cooldown has passed and the latch re-arms. A closed submission window or orders still open from an earlier cycle also end as `halted-cooldown`; the flatten is retried the next cycle. |
 | 4 | `data` | Fetch prices for the universe, then fundamentals for the names that have prices. Names that cannot be priced or lack fundamentals are recorded as unresolved. |
 | 5 | `shortlist` | Score the names on the factors and pick the long and short candidates. |
 | 6 | `research` | Research the shortlist (below). |
@@ -43,7 +43,9 @@ A blocked plan (the risk engine vetoed or halted) is recorded as `blocked` and a
 | `nothing-to-do` | The budget fitted no name, or the plan had no orders. |
 | `rejected` | The gate did not approve. |
 | `blocked` | The risk engine's veto or halt blocked the plan. |
-| `halted-preflight` | A circuit breaker had already tripped before planning. |
+| `halted-preflight` | The daily-loss breaker had tripped before planning. |
+| `flattened-breaker` | The drawdown breaker is latched: the risk engine closed the held positions without planning or approval. |
+| `halted-cooldown` | The drawdown breaker is latched and nothing was sent: the book is flat and cooling down, or the flatten waits for the next cycle. |
 | `dry-run` | The plan was built and the cycle stopped before approval. |
 | `error` | A stage raised an exception. The report names the failed stage. |
 | `interrupted` | The cycle was interrupted. The report names the stage. |

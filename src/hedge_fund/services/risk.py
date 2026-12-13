@@ -7,13 +7,15 @@ import math
 import pandas as pd
 
 from hedge_fund.domain.portfolio import TargetPortfolio
-from hedge_fund.domain.risk import NavHistory, RiskVerdict
+from hedge_fund.domain.risk import LatchPoint, LatchState, NavHistory, RiskFit, RiskVerdict
 from hedge_fund.domain.snapshot import PriceSnapshot
+from hedge_fund.engine.portfolio.fit_limits import DEFAULT_MARGIN, fit_to_risk_limits
 from hedge_fund.engine.portfolio.risk_model import DEFAULT_RISK, RiskParams, validate_risk_params
 from hedge_fund.engine.risk.breakers import (
     DEFAULT_BREAKERS,
     BreakerParams,
     check_breakers,
+    drawdown_latch,
     validate_breakers,
 )
 from hedge_fund.engine.risk.factor_model import decompose, empty_breakdown, fit_factor_model
@@ -34,6 +36,7 @@ def assess_portfolio(
     benchmark: pd.Series,
     *,
     nav: NavHistory = (),
+    latch: LatchState | None = None,
     limits: RiskLimits = DEFAULT_LIMITS,
     breakers: BreakerParams = DEFAULT_BREAKERS,
     risk: RiskParams = DEFAULT_RISK,
@@ -47,14 +50,20 @@ def assess_portfolio(
     position sector that differs from the snapshot's, on a NAV history ending after
     ``as_of`` or malformed, or on any invalid param set (all checked up front, even for an
     empty book); factor-model errors (zero benchmark variance, too few usable days)
-    propagate.
+    propagate. ``latch`` is ``drawdown_latch`` over the same snapshots as ``nav`` (the cycle
+    passes it); without one it is replayed from ``nav`` as a book that is never flat, so a
+    trip never re-arms.
     """
     benchmark = naive_dates(benchmark)
     validate_book_inputs(target, snapshot, benchmark, nav)
     validate_limits(limits)
     validate_breakers(breakers)
     validate_risk_params(risk)
-    state = check_breakers(nav, params=breakers)
+    if latch is None:  # flatness unknown: a never-flat book, whose latch never re-arms
+        latch = drawdown_latch(
+            tuple(LatchPoint(date=p.date, nav=p.nav, is_flat=False) for p in nav), params=breakers
+        )
+    state = check_breakers(nav, latch, params=breakers)
     weights = {p.ticker: p.weight for p in target.positions}
     if weights:
         model = fit_factor_model(snapshot.closes, benchmark, snapshot.sectors, params=risk)
@@ -63,6 +72,33 @@ def assess_portfolio(
         breakdown = empty_breakdown()
     violations = check_exposures(target, limits=limits) + check_risk(breakdown, limits=limits)
     return assess(target.as_of, violations, breakdown, state)
+
+
+def fit_portfolio(
+    target: TargetPortfolio,
+    snapshot: PriceSnapshot,
+    benchmark: pd.Series,
+    *,
+    limits: RiskLimits = DEFAULT_LIMITS,
+    risk: RiskParams = DEFAULT_RISK,
+    margin: float = DEFAULT_MARGIN,
+) -> tuple[TargetPortfolio, RiskFit]:
+    """``target`` scaled down to the ``vol`` and ``name_risk`` limits before the risk check.
+
+    Fits the same factor model ``assess_portfolio`` fits, so the two measure alike; the
+    verdict stays the backstop. Raises ValueError on the inputs ``assess_portfolio`` rejects
+    (without the NAV ones) and on invalid limits, risk params or margin.
+    """
+    benchmark = naive_dates(benchmark)
+    validate_book_inputs(target, snapshot, benchmark, ())
+    validate_limits(limits)
+    validate_risk_params(risk)
+    if not 0.0 <= margin < 1.0:
+        raise ValueError(f"margin must be in [0, 1), got {margin!r}")
+    if not target.positions:
+        return target, RiskFit(scale=1.0, clipped=(), fits=True)
+    model = fit_factor_model(snapshot.closes, benchmark, snapshot.sectors, params=risk)
+    return fit_to_risk_limits(target, model, limits=limits, margin=margin)
 
 
 def validate_book_inputs(

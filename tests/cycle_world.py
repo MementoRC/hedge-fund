@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import functools
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 
@@ -13,6 +13,7 @@ from hedge_fund.domain.shortlist import Side
 from hedge_fund.engine.factors.score import score
 from hedge_fund.engine.risk.limits import RiskLimits
 from hedge_fund.engine.shortlist.select import shortlist
+from hedge_fund.ports.lock import CycleLock
 from hedge_fund.services.cycle import CycleDeps, CycleParams
 from hedge_fund.services.fundamentals import build_fundamentals_snapshot
 from hedge_fund.services.snapshots import build_snapshot
@@ -22,6 +23,9 @@ from tests.fakes import (
     FakeFundamentalsProvider,
     FakeMacroProvider,
     FakeProvider,
+    InMemoryAdoptionStore,
+    InMemoryBreakerResetStore,
+    InMemoryFillStore,
     InMemoryReportStore,
     InMemoryResearchStore,
     InMemorySnapshotStore,
@@ -110,6 +114,10 @@ class World:
     universe: Universe = field(default_factory=universe)
     price_table: PriceTable = field(default_factory=PriceTable)
     params: CycleParams = CycleParams(limits=LOOSE_LIMITS)
+    reset_store: InMemoryBreakerResetStore | None = None
+    fills: InMemoryFillStore | None = None
+    adoption: InMemoryAdoptionStore | None = None
+    account_lock: Callable[[str], CycleLock] | None = None
 
     @property
     def deps(self) -> CycleDeps:
@@ -126,4 +134,8 @@ class World:
             report_store=self.report_store,
             params=self.params,
             price_table=self.price_table,
+            reset_store=self.reset_store,
+            fills=self.fills,
+            adoption=self.adoption,
+            account_lock=self.account_lock,
         )

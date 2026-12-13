@@ -18,7 +18,7 @@ from hedge_fund.domain.account import AccountSnapshot
 from hedge_fund.domain.approval import ApprovalStatus
 from hedge_fund.domain.attribution import AttributeOutcome, AttributionReport, AttributionTotals
 from hedge_fund.domain.backtest import BacktestReport, Performance
-from hedge_fund.domain.cycle import CycleOutcome, CycleReport
+from hedge_fund.domain.cycle import HALT_OUTCOMES, CycleOutcome, CycleReport
 from hedge_fund.domain.portfolio import TargetPortfolio
 from hedge_fund.domain.research import ResearchResult, Verdict
 from hedge_fund.domain.risk import NavHistory, NavPoint
@@ -187,6 +187,8 @@ class BacktestRun:
     sharpe: float | None
     beta: float | None
     breaker_days: int
+    flatten_count: int
+    cooldown_cycles: int
     biases: tuple[str, ...]
 
 
@@ -412,7 +414,7 @@ def _cycle_row(report: CycleReport) -> CycleRow:
         vetoes=()
         if verdict is None
         else tuple(f"{v.check}: {v.detail}" for v in verdict.violations),
-        halted=False if verdict is None else verdict.halt,
+        halted=report.outcome in HALT_OUTCOMES or (verdict is not None and verdict.halt),
         approval=None if report.decision is None else report.decision.status,
         budget=None if report.budget is None else report.budget.budget,
         spent=None if report.spend is None else report.spend.total,
@@ -454,5 +456,7 @@ def _run(report: BacktestReport) -> BacktestRun:
         sharpe=metrics.strategy.sharpe,
         beta=metrics.beta,
         breaker_days=metrics.honesty.daily_breaker_days + metrics.honesty.drawdown_breaker_days,
+        flatten_count=metrics.honesty.flatten_count,
+        cooldown_cycles=metrics.honesty.cooldown_cycles,
         biases=report.biases,
     )

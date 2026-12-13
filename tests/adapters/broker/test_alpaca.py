@@ -22,6 +22,7 @@ KEY_ID = "test-key-id"
 SECRET = "test-secret"  # noqa: S105  # nosec B105 (fake test key)
 HEADERS = {"APCA-API-KEY-ID": KEY_ID, "APCA-API-SECRET-KEY": SECRET}
 EQUITY = {"equity": "1000.5", "cash": "12.0"}
+GET_KWARGS = {"headers": HEADERS, "timeout": 30, "allow_redirects": False}
 
 
 class FakeTime:
@@ -162,9 +163,47 @@ def test_arguments_take_precedence_over_env(monkeypatch: pytest.MonkeyPatch) -> 
 def test_account_request_and_equity() -> None:
     get = FakeGet(FakeResponse(200, EQUITY))
     assert _broker(get).account() == Account(equity=1000.5)
+    assert get.calls == [(f"{BASE_URL}/v2/account", {**GET_KWARGS, "params": None})]
+
+
+def test_account_carries_the_endpoints_account_id() -> None:
+    get = FakeGet(FakeResponse(200, {**EQUITY, "id": "904837e3-3b76-47ec-b432-046db621571b"}))
+    assert _broker(get).account() == Account(
+        equity=1000.5, account_id="904837e3-3b76-47ec-b432-046db621571b"
+    )
+
+
+@pytest.mark.parametrize("body_id", [None, 7, ""])
+def test_a_missing_or_unusable_account_id_is_none(body_id: Any) -> None:
+    get = FakeGet(FakeResponse(200, {**EQUITY, "id": body_id}))
+    assert _broker(get).account().account_id is None
+
+
+def test_open_order_count_asks_for_open_orders_and_counts_them() -> None:
+    get = FakeGet(FakeResponse(200, [{"id": "1"}, {"id": "2"}]))
+    assert _broker(get).open_order_count() == 2
     assert get.calls == [
-        (f"{BASE_URL}/v2/account", {"headers": HEADERS, "params": None, "timeout": 30})
+        (
+            f"{BASE_URL}/v2/orders",
+            {**GET_KWARGS, "params": {"status": "open", "limit": "500", "nested": "false"}},
+        )
     ]
+
+
+def test_no_open_orders_counts_zero() -> None:
+    assert _broker(FakeGet(FakeResponse(200, []))).open_order_count() == 0
+
+
+@pytest.mark.parametrize("payload", [{"orders": []}, "[]", None])
+def test_open_order_count_rejects_a_body_that_is_not_an_array(payload: Any) -> None:
+    with pytest.raises(BrokerError, match=r"GET /v2/orders: body is not an array"):
+        _broker(FakeGet(FakeResponse(200, payload))).open_order_count()
+
+
+@pytest.mark.parametrize("status", [400, 401, 404])
+def test_open_order_count_non_200_raises(status: int) -> None:
+    with pytest.raises(BrokerError, match=f"GET /v2/orders: HTTP {status}"):
+        _broker(FakeGet(FakeResponse(status, {}))).open_order_count()
 
 
 @pytest.mark.parametrize(
@@ -292,9 +331,7 @@ def _holdings(payload: Any) -> tuple[Holding, ...]:
 def test_positions_request() -> None:
     get = FakeGet(FakeResponse(200, []))
     assert _broker(get).positions() == ()
-    assert get.calls == [
-        (f"{BASE_URL}/v2/positions", {"headers": HEADERS, "params": None, "timeout": 30})
-    ]
+    assert get.calls == [(f"{BASE_URL}/v2/positions", {**GET_KWARGS, "params": None})]
 
 
 def test_positions_are_signed_by_side_and_sorted() -> None:
@@ -419,6 +456,7 @@ def test_submit_posts_a_market_on_open_order() -> None:
                     "client_order_id": CID,
                 },
                 "timeout": 30,
+                "allow_redirects": False,
             },
         )
     ]
@@ -490,9 +528,7 @@ def test_422_with_a_live_or_filled_order_is_duplicate(status: str) -> None:
     assert _broker(get, post).submit(REQUEST) == _result(
         SubmitStatus.DUPLICATE, broker_order_id="ord-9"
     )
-    assert get.calls == [
-        (LOOKUP_URL, {"headers": HEADERS, "params": {"client_order_id": CID}, "timeout": 30})
-    ]
+    assert get.calls == [(LOOKUP_URL, {**GET_KWARGS, "params": {"client_order_id": CID}})]
 
 
 @pytest.mark.parametrize("status", ["canceled", "expired", "rejected"])
@@ -502,6 +538,31 @@ def test_422_with_a_dead_order_is_rejected(status: str) -> None:
     assert _broker(get, post).submit(REQUEST) == _result(
         SubmitStatus.REJECTED, reason=f"existing order {status}"
     )
+
+
+@pytest.mark.parametrize("status", ["canceled", "expired"])
+def test_422_with_a_dead_order_that_partly_filled_is_duplicate(status: str) -> None:
+    get = FakeGet(FakeResponse(200, _existing(status=status, filled_qty="5")))
+    post = FakePost(FakeResponse(422, NOT_UNIQUE))
+    assert _broker(get, post).submit(REQUEST) == _result(
+        SubmitStatus.DUPLICATE, broker_order_id="ord-9"
+    )
+
+
+def test_422_with_a_dead_order_and_zero_filled_qty_is_rejected() -> None:
+    get = FakeGet(FakeResponse(200, _existing(status="canceled", filled_qty="0")))
+    post = FakePost(FakeResponse(422, NOT_UNIQUE))
+    assert _broker(get, post).submit(REQUEST) == _result(
+        SubmitStatus.REJECTED, reason="existing order canceled"
+    )
+
+
+@pytest.mark.parametrize("filled", ["many", "-1", "NaN", 5])
+def test_422_lookup_with_a_malformed_filled_qty_raises(filled: Any) -> None:
+    get = FakeGet(FakeResponse(200, _existing(status="canceled", filled_qty=filled)))
+    post = FakePost(FakeResponse(422, NOT_UNIQUE))
+    with pytest.raises(BrokerError, match="filled_qty"):
+        _broker(get, post).submit(REQUEST)
 
 
 @pytest.mark.parametrize(
@@ -543,6 +604,30 @@ def test_422_lookup_other_status_raises(status: int) -> None:
     post = FakePost(FakeResponse(422, NOT_UNIQUE))
     with pytest.raises(BrokerError, match=f"GET /v2/orders:by_client_order_id: HTTP {status}"):
         _broker(get, post).submit(REQUEST)
+
+
+def test_no_request_follows_a_redirect() -> None:
+    account = FakeGet(FakeResponse(200, EQUITY), FakeResponse(200, []))
+    lookup = FakeGet(FakeResponse(200, _existing(status="accepted")))
+    post = FakePost(FakeResponse(422, NOT_UNIQUE))
+    broker = _broker(account, post)
+    broker.account()
+    broker.positions()
+    _broker(lookup, post).submit(REQUEST)
+    sent = [*account.calls, *lookup.calls, *post.calls]
+    assert len(sent) == 4
+    assert all(kwargs["allow_redirects"] is False for _, kwargs in sent)
+
+
+@pytest.mark.parametrize("status", [301, 302, 307, 308])
+def test_a_redirect_is_a_broker_error(status: int) -> None:
+    redirect = FakeResponse(status)
+    with pytest.raises(BrokerError, match=f"HTTP {status}"):
+        _broker(post=FakePost(redirect)).submit(REQUEST)
+    with pytest.raises(BrokerError, match=f"HTTP {status}"):
+        _broker(FakeGet(redirect)).account()
+    with pytest.raises(BrokerError, match=f"HTTP {status}"):
+        _broker(FakeGet(redirect)).order_status(CID)
 
 
 @pytest.mark.parametrize("status", [201, 400, 401, 404])
@@ -672,9 +757,7 @@ def test_order_status_looks_the_id_up_and_parses_a_filled_order() -> None:
         filled_at=OPEN,
         broker_state="filled",
     )
-    assert get.calls == [
-        (LOOKUP_URL, {"headers": HEADERS, "params": {"client_order_id": SCID}, "timeout": 30})
-    ]
+    assert get.calls == [(LOOKUP_URL, {**GET_KWARGS, "params": {"client_order_id": SCID}})]
     assert post.calls == []
 
 

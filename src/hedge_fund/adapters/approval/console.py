@@ -23,7 +23,7 @@ def _write_stdout(text: str) -> None:
     sys.stdout.flush()
 
 
-def _stdin_is_interactive() -> bool:
+def stdin_is_interactive() -> bool:
     """Looks ``sys.stdin`` up at call time; a missing stdin is not interactive."""
     return sys.stdin is not None and sys.stdin.isatty()
 
@@ -36,7 +36,7 @@ class ConsoleApprovalGate:
         *,
         read_line: Callable[[str], str] = input,
         write: Callable[[str], None] = _write_stdout,
-        is_interactive: Callable[[], bool] = _stdin_is_interactive,
+        is_interactive: Callable[[], bool] = stdin_is_interactive,
     ) -> None:
         self._read_line = read_line
         self._write = write

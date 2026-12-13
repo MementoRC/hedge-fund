@@ -8,10 +8,18 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-from hedge_fund.adapters._json import decode_float, decode_int, decode_optional, jsonable
+from hedge_fund.adapters._json import (
+    decode_bool,
+    decode_float,
+    decode_int,
+    decode_optional,
+    jsonable,
+)
 from hedge_fund.adapters._load import load_dir
 from hedge_fund.adapters.data._atomic import atomic_create
 from hedge_fund.domain.backtest import (
+    HALT_STREAK_RULE,
+    LEGACY_HALT_STREAK_RULE,
     BacktestMetrics,
     BacktestReport,
     Honesty,
@@ -94,6 +102,12 @@ def _trading_costs(item: Mapping[str, Any]) -> TradingCosts:
 
 
 def _honesty(item: Mapping[str, Any]) -> Honesty:
+    rule = decode_int(item.get("halt_streak_rule", LEGACY_HALT_STREAK_RULE))
+    flattens = decode_int(item.get("flatten_count", 0))
+    # Only per-outcome counts are stored, so an old-rule streak cannot be recomputed. It is
+    # wrong only when flattens existed; then report it as unknown rather than stale.
+    stale = rule < HALT_STREAK_RULE and flattens > 0
+    streak: Mapping[str, Any] = {} if stale else item
     return Honesty(
         price_unresolved=dict(item["price_unresolved"]),
         fundamentals_unresolved=decode_int(item["fundamentals_unresolved"]),
@@ -103,4 +117,10 @@ def _honesty(item: Mapping[str, Any]) -> Honesty:
         daily_breaker_days=decode_int(item["daily_breaker_days"]),
         drawdown_breaker_days=decode_int(item["drawdown_breaker_days"]),
         outcomes=dict(item["outcomes"]),
+        max_halt_streak=decode_optional(streak.get("max_halt_streak"), decode_int),
+        halt_streak_exceeded=decode_optional(streak.get("halt_streak_exceeded"), decode_bool),
+        halt_streak_limit=decode_optional(streak.get("halt_streak_limit"), decode_int),
+        flatten_count=flattens,
+        cooldown_cycles=decode_int(item.get("cooldown_cycles", 0)),
+        halt_streak_rule=HALT_STREAK_RULE if stale else rule,
     )

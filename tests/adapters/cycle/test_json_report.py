@@ -24,7 +24,7 @@ from hedge_fund.domain.ledger import ReportLoad
 from hedge_fund.domain.orders import Holding, Order, OrderAction, OrderPlan
 from hedge_fund.domain.portfolio import Position, TargetPortfolio
 from hedge_fund.domain.research import NameResearch, Rating, ResearchResult, RunRecord, Verdict
-from hedge_fund.domain.risk import BreakerState, RiskBreakdown, RiskVerdict, Violation
+from hedge_fund.domain.risk import BreakerState, RiskBreakdown, RiskFit, RiskVerdict, Violation
 from hedge_fund.domain.shortlist import Candidate, Shortlist, Side
 from hedge_fund.ports.cycle import CycleReportStore
 
@@ -166,6 +166,8 @@ REPORT = CycleReport(
         reasons=("k 3→2: 40×3×$0.80=$96.00 > $80.00",),
     ),
     spend=Spend(total=1.5, runs=1, unknown_runs=0, usage=(USAGE,), over_budget=False),
+    risk_fit=RiskFit(scale=0.9, clipped=("AAPL",), fits=True),
+    terminal=True,
 )
 
 ORDER_JSON = {
@@ -269,6 +271,7 @@ EXPECTED: dict[str, Any] = {
             "drawdown": 0.02,
             "daily_tripped": False,
             "drawdown_tripped": False,
+            "terminal": False,
         },
     },
     "order_prices": {"AAPL": [100.5, "2026-09-30"], "XOM": [110.25, "2026-09-29"]},
@@ -318,6 +321,8 @@ EXPECTED: dict[str, Any] = {
         "usage": [USAGE_JSON],
         "over_budget": False,
     },
+    "risk_fit": {"scale": 0.9, "clipped": ["AAPL"], "fits": True},
+    "terminal": True,
 }
 
 
@@ -424,6 +429,34 @@ def test_load_all_reads_back_what_save_wrote(tmp_path: Path) -> None:
     assert load.unreadable == {}
 
 
+def test_a_report_written_before_the_terminal_latch_loads_as_not_terminal(tmp_path: Path) -> None:
+    store: CycleReportStore = JsonCycleReportStore(tmp_path)
+    store.save(REPORT)
+    [path] = _runs(tmp_path)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    del data["verdict"]["breakers"]["terminal"]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    [loaded] = store.load_all().reports
+    assert loaded.verdict is not None
+    assert loaded.verdict.breakers.terminal is False
+
+
+def test_the_terminal_flag_round_trips_and_a_report_without_it_loads_as_false(
+    tmp_path: Path,
+) -> None:
+    store: CycleReportStore = JsonCycleReportStore(tmp_path)
+    store.save(REPORT)
+    [path] = _runs(tmp_path)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["terminal"] is True
+    assert store.load_all().reports[0].terminal is True
+    del data["terminal"]  # a report saved before the terminal latch
+    path.write_text(json.dumps(data), encoding="utf-8")
+    load = store.load_all()
+    assert load.unreadable == {}
+    assert load.reports[0].terminal is False
+
+
 def test_load_all_sorts_by_started_at(tmp_path: Path) -> None:
     store = JsonCycleReportStore(tmp_path)
     later = dataclasses.replace(
@@ -458,6 +491,69 @@ def test_an_undecodable_run_file_is_listed_and_skipped(tmp_path: Path) -> None:
         "2026-09-29_220000.json": "KeyError: 'started_at'",
         "garbage.json": "JSONDecodeError: Expecting value: line 1 column 1 (char 0)",
     }
+
+
+def test_an_intent_is_written_beside_the_final_name_and_loads(tmp_path: Path) -> None:
+    store = JsonCycleReportStore(tmp_path)
+    intent = dataclasses.replace(REPORT, verdict=None, execution_interrupted=True)
+    store.save_intent(intent)
+    assert [path.name for path in _runs(tmp_path)] == ["2026-09-30_220509.intent.json"]
+    assert store.load_all().reports == (intent,)
+
+
+def test_an_intent_whose_final_report_exists_is_dropped_on_load(tmp_path: Path) -> None:
+    store = JsonCycleReportStore(tmp_path)
+    final = dataclasses.replace(REPORT, verdict=None)
+    store.save_intent(dataclasses.replace(final, execution_interrupted=True))
+    store.save(final)
+    load = store.load_all()
+    assert load.reports == (final,)
+    assert load.unreadable == {}
+
+
+def test_an_intent_is_kept_when_its_final_report_is_unreadable(tmp_path: Path) -> None:
+    store = JsonCycleReportStore(tmp_path)
+    intent = dataclasses.replace(REPORT, verdict=None, execution_interrupted=True)
+    store.save_intent(intent)
+    (tmp_path / "runs" / "2026-09-30_220509.json").write_text("{", encoding="utf-8")
+    load = store.load_all()
+    assert load.reports == (intent,)
+    assert list(load.unreadable) == ["2026-09-30_220509.json"]
+
+
+def test_an_intent_is_kept_when_the_same_name_report_is_a_dry_run(tmp_path: Path) -> None:
+    store = JsonCycleReportStore(tmp_path)
+    intent = dataclasses.replace(REPORT, verdict=None, dry_run=False, execution_interrupted=True)
+    store.save_intent(intent)
+    store.save(dataclasses.replace(intent, dry_run=True, execution_interrupted=False))
+    assert intent in store.load_all().reports
+
+
+def test_discarding_an_intent_removes_it_and_tolerates_a_missing_one(tmp_path: Path) -> None:
+    store = JsonCycleReportStore(tmp_path)
+    intent = dataclasses.replace(REPORT, verdict=None)
+    store.save_intent(intent)
+    store.discard_intent(intent)
+    store.discard_intent(intent)
+    assert _runs(tmp_path) == []
+
+
+def test_an_intent_is_refused_when_the_final_report_or_intent_exists(tmp_path: Path) -> None:
+    store = JsonCycleReportStore(tmp_path)
+    report = dataclasses.replace(REPORT, verdict=None)
+    store.save_intent(report)
+    with pytest.raises(FileExistsError, match="intent"):
+        store.save_intent(report)
+    store.save(report)
+    with pytest.raises(FileExistsError, match="report"):
+        store.save_intent(report)
+
+
+def test_an_unreadable_intent_is_listed_not_raised(tmp_path: Path) -> None:
+    store = JsonCycleReportStore(tmp_path)
+    (tmp_path / "runs").mkdir()
+    (tmp_path / "runs" / "2026-09-30_220509.intent.json").write_text("{", encoding="utf-8")
+    assert list(store.load_all().unreadable) == ["2026-09-30_220509.intent.json"]
 
 
 def test_a_run_file_with_a_wrong_container_type_is_listed_not_raised(tmp_path: Path) -> None:

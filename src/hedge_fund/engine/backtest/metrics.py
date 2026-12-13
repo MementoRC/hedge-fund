@@ -5,7 +5,7 @@ from __future__ import annotations
 import itertools
 import math
 import statistics
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import date
 
 from hedge_fund.domain.backtest import (
@@ -15,8 +15,8 @@ from hedge_fund.domain.backtest import (
     SimEventKind,
     TradingCosts,
 )
-from hedge_fund.domain.risk import NavHistory
-from hedge_fund.engine.backtest.honesty import CycleFacts, honesty
+from hedge_fund.domain.risk import LatchPoint, NavHistory
+from hedge_fund.engine.backtest.honesty import DEFAULT_MAX_HALT_STREAK, CycleFacts, honesty
 from hedge_fund.engine.factors.definitions import TRADING_DAYS
 from hedge_fund.engine.risk.breakers import DEFAULT_BREAKERS, BreakerParams, validate_nav
 
@@ -46,6 +46,12 @@ def performance(nav: NavHistory) -> Performance:
         peak=peak,
         trough=trough,
     )
+
+
+def max_drawdown(nav: NavHistory) -> float:
+    """Largest peak-to-trough fall of a validated ``nav``, as a positive fraction."""
+    _validate_curve(nav)
+    return _max_drawdown(nav)[0]
 
 
 def beta(nav: NavHistory, benchmark: NavHistory) -> float | None:
@@ -81,16 +87,27 @@ def backtest_metrics(
     reports: Iterable[CycleFacts],
     *,
     flagged: Iterable[str],
+    points: Sequence[LatchPoint],
     params: BreakerParams = DEFAULT_BREAKERS,
+    max_halt_streak: int = DEFAULT_MAX_HALT_STREAK,
 ) -> BacktestMetrics:
-    """Every metric of a run; ``benchmark`` must share ``nav``'s dates."""
+    """Every metric of a run; ``benchmark`` must share ``nav``'s dates and ``points`` are
+    the run's ``latch_points``."""
     events = tuple(events)
     return BacktestMetrics(
         strategy=performance(nav),
         benchmark=performance(benchmark),
         beta=beta(nav, benchmark),
         costs=trading_costs(events, nav),
-        honesty=honesty(reports, events, nav, flagged=flagged, params=params),
+        honesty=honesty(
+            reports,
+            events,
+            nav,
+            flagged=flagged,
+            points=points,
+            params=params,
+            max_halt_streak=max_halt_streak,
+        ),
     )
 
 

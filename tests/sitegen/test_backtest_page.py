@@ -43,6 +43,8 @@ def test_the_page_names_the_one_run_and_its_full_window_figures() -> None:
         "Sharpe (full window)",
         "Beta (full window)",
         "Breaker days",
+        "Breaker flattens",
+        "Cooldown cycles",
         "Trading days",
     ):
         assert f"| {cell(label)} |" in page

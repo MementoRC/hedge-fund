@@ -233,6 +233,15 @@ def test_a_halted_cycle_shows_the_halt_the_error_and_the_unresolved_tickers() ->
     assert "Unresolved tickers (no price or fundamentals): 2." in _captions(at)
 
 
+def test_a_breaker_cycle_without_a_verdict_shows_the_halt() -> None:
+    at = open_page(page_of_builder, None, "cycles", "breaker_state")
+
+    assert len(at.exception) == 0
+    assert "**Halted** by a risk breaker." in _markdown(at)
+    at.selectbox[0].select_index(1).run()
+    assert "**Halted** by a risk breaker." in _markdown(at)
+
+
 def test_veto_and_error_text_is_sent_escaped() -> None:
     at = open_page(page_of_builder, None, "cycles", "escaped_text_state")
 

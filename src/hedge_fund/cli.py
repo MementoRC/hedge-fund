@@ -22,6 +22,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import re
 import shutil
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, time, timedelta
@@ -960,6 +961,13 @@ def _redacted(text: str) -> str:
     return text
 
 
+def _one_line(text: str) -> str:
+    """``text`` with every control character escaped (``\\n``, ``\\x1b``), so it stays one line."""
+    return re.sub(
+        r"[\x00-\x1f\x7f-\x9f]", lambda m: m.group().encode("unicode_escape").decode(), text
+    )
+
+
 def _g100_summary(report: G100Report, runs: Path) -> str:
     """Status, as_of and delay, equity, the plan, every leg, any veto, tracking; the reports dir."""
     lines = [
@@ -978,7 +986,9 @@ def _g100_summary(report: G100Report, runs: Path) -> str:
 
 def _g100_leg_line(leg: G100Leg) -> str:
     status = "not sent" if leg.status is None else leg.status.value
-    reason = f": {leg.reason}" if leg.status in _FAILED_LEGS and leg.reason else ""
+    reason = (
+        f": {_one_line(_redacted(leg.reason))}" if leg.status in _FAILED_LEGS and leg.reason else ""
+    )
     return f"  {leg.request.client_order_id}: {status}{reason}"
 
 

@@ -21,10 +21,14 @@ from hedge_fund.adapters.data.etf_cache import CachingEtfBars
 from hedge_fund.adapters.data.yfinance_etf import YFinanceEtfBars
 from hedge_fund.adapters.g100 import JsonG100ReportStore
 from hedge_fund.adapters.ledger import JsonFillStore
-from hedge_fund.domain.g100 import G100Status
+from hedge_fund.domain.execution import SubmitStatus
+from hedge_fund.domain.g100 import G100Report, G100Status
+from hedge_fund.domain.orders import OrderAction
 from hedge_fund.ports.data import DataProviderError
+from hedge_fund.ports.g100_reports import G100ReportStore
 from hedge_fund.services.g100_cycle import G100Keys
 from tests.cycle_world import Clock
+from tests.g100_factories import leg as g100_leg
 from tests.g100_factories import report as g100_report
 from tests.g100_world import (
     APRIL_EVENING,
@@ -35,6 +39,31 @@ from tests.g100_world import (
 )
 
 runner = CliRunner()
+
+
+class _SaveFails:
+    """A report store whose final ``save`` fails; the intent calls pass through."""
+
+    def __init__(self, inner: G100ReportStore) -> None:
+        self._inner = inner
+
+    def save(self, report: G100Report) -> None:
+        raise OSError("disk full")
+
+    def save_intent(self, report: G100Report) -> None:
+        self._inner.save_intent(report)
+
+    def discard_intent(self, report: G100Report) -> None:
+        self._inner.discard_intent(report)
+
+    def load_all(self) -> tuple[G100Report, ...]:
+        return self._inner.load_all()
+
+
+def _legs(text: str) -> dict[str, str]:
+    """client_order_id -> "<status>[: <reason>]" for every leg line of a summary."""
+    pairs = (line.strip().split(": ", 1) for line in text.splitlines() if line.startswith("  hf-"))
+    return dict(pairs)
 
 
 def _invoke(*args: str) -> Result:
@@ -89,8 +118,112 @@ def test_rejected_legs_exit_3_with_their_reason_and_a_stderr_line(world: G100Wor
 
     assert result.exit_code == 3
     assert "status: submitted" in result.output
-    assert result.output.count("rejected: insufficient buying power") == 4
+    assert len(world.alpaca.posted) == 4
+    expected = dict.fromkeys(world.alpaca.posted, "rejected: insufficient buying power")
+    assert _legs(result.output) == expected
     assert "g100: 4 order(s) failed; see report" in result.stderr
+
+
+def test_some_accepted_and_one_rejected_leg_exits_3_and_counts_only_the_failed(
+    world: G100World,
+) -> None:
+    world.alpaca.reject_tickers = {"GLD"}
+
+    result = _at(world)
+
+    assert result.exit_code == 3
+    assert len(world.alpaca.posted) == 4
+    assert _legs(result.output) == {
+        cid: "rejected: insufficient buying power" if "-GLD-" in cid else "accepted"
+        for cid in world.alpaca.posted
+    }
+    assert "g100: 1 order(s) failed; see report" in result.stderr
+    [persisted] = world.reports()
+    assert persisted.status is G100Status.SUBMITTED
+
+
+def test_a_rejected_sell_with_skipped_buys_counts_one_failed_leg(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    orders = (
+        dataclasses.replace(
+            g100_leg("QQQ", SubmitStatus.REJECTED, action=OrderAction.SELL), reason="no shares"
+        ),
+        g100_leg("SPY", SubmitStatus.SKIPPED),
+        g100_leg("TLT", SubmitStatus.SKIPPED),
+    )
+    monkeypatch.setattr(cli, "run_g100_cycle", lambda deps, options: g100_report(orders=orders))
+
+    result = _at(world)
+
+    assert result.exit_code == 3
+    assert _legs(result.output) == {
+        orders[0].request.client_order_id: "rejected: no shares",
+        orders[1].request.client_order_id: "skipped",
+        orders[2].request.client_order_id: "skipped",
+    }
+    assert "g100: 1 order(s) failed; see report" in result.stderr
+
+
+def test_a_failed_leg_reason_is_redacted_and_kept_on_one_line(
+    world: G100World, keys: dict[str, str]
+) -> None:
+    world.alpaca.reject_sides = {"buy"}
+    world.alpaca.reject_message = f"bad {keys['G100_APCA_API_KEY_ID']}\nsecond\tline\x1b[0m"
+
+    result = _at(world)
+
+    assert result.exit_code == 3
+    assert keys["G100_APCA_API_KEY_ID"] not in result.stdout
+    assert keys["G100_APCA_API_KEY_ID"] not in result.stderr
+    assert "<redacted>" in result.stdout
+    assert len(world.alpaca.posted) == 4
+    expected = dict.fromkeys(
+        world.alpaca.posted, "rejected: bad <redacted>\\nsecond\\tline\\x1b[0m"
+    )
+    assert _legs(result.stdout) == expected
+
+
+def test_a_failed_leg_reason_is_redacted_on_the_save_error_path(
+    world: G100World, monkeypatch: pytest.MonkeyPatch, keys: dict[str, str]
+) -> None:
+    world.alpaca.reject_sides = {"buy"}
+    world.alpaca.reject_message = f"bad {keys['G100_APCA_API_SECRET_KEY']}\nsecond"
+    monkeypatch.setattr(
+        cli,
+        "build_g100_deps",
+        lambda root: dataclasses.replace(world.deps(), reports=_SaveFails(world.deps().reports)),
+    )
+
+    result = _at(world)
+
+    assert result.exit_code == 1
+    assert keys["G100_APCA_API_SECRET_KEY"] not in result.stdout
+    assert keys["G100_APCA_API_SECRET_KEY"] not in result.stderr
+    assert len(world.alpaca.posted) == 4
+    expected = dict.fromkeys(world.alpaca.posted, "rejected: bad <redacted>\\nsecond")
+    assert _legs(result.stdout) == expected
+
+
+def test_a_save_error_after_a_rejected_submission_exits_1_without_the_failed_notice(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.alpaca.reject_sides = {"buy"}
+    monkeypatch.setattr(
+        cli,
+        "build_g100_deps",
+        lambda root: dataclasses.replace(world.deps(), reports=_SaveFails(world.deps().reports)),
+    )
+
+    result = _at(world)
+
+    assert result.exit_code == 1
+    assert len(world.alpaca.posted) == 4
+    expected = dict.fromkeys(world.alpaca.posted, "rejected: insufficient buying power")
+    assert _legs(result.stdout) == expected
+    assert "the G100 report was not saved" in result.stderr
+    assert "order(s) failed" not in result.stderr
+    assert "order(s) failed" not in result.stdout
 
 
 def test_an_error_leg_exits_3_with_its_reason(world: G100World) -> None:
@@ -99,10 +232,11 @@ def test_an_error_leg_exits_3_with_its_reason(world: G100World) -> None:
     result = _at(world)
 
     assert result.exit_code == 3
-    assert "error: " in result.output
-    assert "HTTP 400" in result.output
-    assert "g100: " in result.stderr
-    assert "order(s) failed; see report" in result.stderr
+    legs = _legs(result.output)
+    assert len(world.alpaca.posted) == 4
+    assert set(legs) == set(world.alpaca.posted)
+    assert all(text.startswith("error: ") and "HTTP 400" in text for text in legs.values())
+    assert "g100: 4 order(s) failed; see report" in result.stderr
 
 
 def test_an_all_ok_submitted_run_prints_no_failure_line(world: G100World) -> None:
@@ -217,6 +351,23 @@ def test_every_status_has_an_exit_code_and_an_unmapped_one_is_1(
 
     assert result.exit_code == _EXIT_0_OR_2.get(status, 1)
     assert f"status: {status.value}" in result.output
+
+
+@pytest.mark.parametrize(
+    "status", [s for s in G100Status if s is not G100Status.SUBMITTED], ids=lambda s: s.value
+)
+def test_a_failed_leg_only_changes_the_exit_of_a_submitted_run(
+    world: G100World, monkeypatch: pytest.MonkeyPatch, status: G100Status
+) -> None:
+    failed = dataclasses.replace(g100_leg("SPY", SubmitStatus.REJECTED), reason="nope")
+    monkeypatch.setattr(
+        cli, "run_g100_cycle", lambda deps, options: g100_report(status=status, orders=(failed,))
+    )
+
+    result = _at(world)
+
+    assert result.exit_code == _EXIT_0_OR_2.get(status, 1)
+    assert "order(s) failed" not in result.stderr
 
 
 def test_the_second_month_prints_the_tracking_line(world: G100World) -> None:

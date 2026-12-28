@@ -176,8 +176,11 @@ def test_all_legs_rejected_is_still_submitted(world: G100World) -> None:
     report = world.run()
 
     assert report.status is G100Status.SUBMITTED
-    assert [leg.status for leg in report.orders] == [SubmitStatus.REJECTED] * 4
-    assert {leg.reason for leg in report.orders} == {"insufficient buying power"}
+    rejected = (SubmitStatus.REJECTED, "insufficient buying power")
+    assert {
+        leg.request.client_order_id: (leg.status, leg.reason) for leg in report.orders
+    } == dict.fromkeys(world.alpaca.posted, rejected)
+    assert len(report.orders) == 4
 
 
 def test_a_broker_error_on_submit_is_an_error_leg_and_the_status_stays_submitted(
@@ -188,8 +191,16 @@ def test_a_broker_error_on_submit_is_an_error_leg_and_the_status_stays_submitted
     report = world.run()
 
     assert report.status is G100Status.SUBMITTED
-    assert SubmitStatus.ERROR in {leg.status for leg in report.orders}
-    assert all(leg.reason for leg in report.orders if leg.status is SubmitStatus.ERROR)
+    errored = {
+        leg.request.client_order_id: (leg.status, leg.reason or "")
+        for leg in report.orders
+        if leg.status is SubmitStatus.ERROR
+    }
+    assert set(errored) == set(world.alpaca.posted)
+    assert len(errored) == 4
+    assert all(
+        status is SubmitStatus.ERROR and "400" in reason for status, reason in errored.values()
+    )
 
 
 def test_a_rejected_sell_skips_the_buys(world: G100World) -> None:

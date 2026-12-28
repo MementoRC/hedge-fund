@@ -71,6 +71,8 @@ class FakeAlpaca:
     orders: dict[str, dict[str, Any]] = field(default_factory=dict)
     lookup_bodies: dict[str, Any] = field(default_factory=dict)
     reject_sides: set[str] = field(default_factory=set)
+    reject_tickers: set[str] = field(default_factory=set)
+    reject_message: str = "insufficient buying power"
     post_error: BaseException | None = None
     post_status: int | None = None  # every POST answers this HTTP status (400 -> BrokerError)
     kill_after_posts: int | None = None
@@ -105,8 +107,8 @@ class FakeAlpaca:
             raise self.post_error
         if self.post_status is not None:
             return FakeResponse(self.post_status, {"message": "bad request"})
-        if body["side"] in self.reject_sides:
-            return FakeResponse(403, {"message": "insufficient buying power"})
+        if body["side"] in self.reject_sides or body["symbol"] in self.reject_tickers:
+            return FakeResponse(403, {"message": self.reject_message})
         self.orders[client_order_id] = {
             "id": f"b-{client_order_id}",
             "client_order_id": client_order_id,

@@ -116,6 +116,7 @@ from hedge_fund.domain.execution import SubmitStatus
 from hedge_fund.domain.g100 import (
     G100_KEY_ID_ENV,
     G100_SECRET_KEY_ENV,
+    G100Leg,
     G100Report,
     G100Status,
     G100Tracking,
@@ -184,6 +185,7 @@ DEFAULT_STATIC_MIX_ROOT = Path("data")
 HOLDOUT_RESULTS = Path("results", "static-mix-holdout.json")  # under <project>/data: runs once
 DEFAULT_G100_ROOT = Path("data", "g100")
 _FAILED_LEGS = frozenset({SubmitStatus.ERROR, SubmitStatus.REJECTED})
+G100_FAILED_LEGS_EXIT = 3  # a SUBMITTED G100 run with a rejected or errored leg (2 is the veto)
 _SETTLE_EXIT: Mapping[SettleOutcome, int] = {
     SettleOutcome.CLEAN: 0,
     SettleOutcome.PENDING: 0,
@@ -894,7 +896,7 @@ def g100_cycle(
 
     Run on a weekday at or after 19:00 ET or before 09:25 ET; orders are market-on-open and
     need console approval. Exit 0 submitted / no-trades / declined / dry-run, 1 on an error
-    or a refusal, 2 on a guard veto.
+    or a refusal, 2 on a guard veto, 3 when submitted but an order was rejected or errored.
     """
     # A relative root is anchored to the project, as static-mix does, so the stock root
     # (DEFAULT_STATIC_MIX_ROOT under the project) is recognised from any cwd.
@@ -931,7 +933,15 @@ def g100_cycle(
     except Exception as exc:
         _fail(_redacted(f"{type(exc).__name__}: {exc}; the partial report is under {runs}"), exc)
     typer.echo(_g100_summary(report, runs))
+    failed = _g100_failed_legs(report)
+    if report.status is G100Status.SUBMITTED and failed:
+        typer.echo(f"g100: {failed} order(s) failed; see report", err=True)
+        raise typer.Exit(G100_FAILED_LEGS_EXIT)
     raise typer.Exit(_G100_EXIT.get(report.status, 1))
+
+
+def _g100_failed_legs(report: G100Report) -> int:
+    return sum(1 for leg in report.orders if leg.status in _FAILED_LEGS)
 
 
 def _redacted(text: str) -> str:
@@ -960,13 +970,16 @@ def _g100_summary(report: G100Report, runs: Path) -> str:
     ]
     if report.planned_orders is not None:
         lines.append(plan_summary(report.planned_orders, report.pre_trade_equity or 0.0).rstrip())
-    lines += [
-        f"  {leg.request.client_order_id}: {'not sent' if leg.status is None else leg.status.value}"
-        for leg in report.orders
-    ]
+    lines += [_g100_leg_line(leg) for leg in report.orders]
     lines += [f"  veto {violation.check}: {violation.detail}" for violation in report.violations]
     lines += [f"tracking: {_tracking_text(report.tracking)}", f"reports: {runs}"]
     return "\n".join(lines)
+
+
+def _g100_leg_line(leg: G100Leg) -> str:
+    status = "not sent" if leg.status is None else leg.status.value
+    reason = f": {leg.reason}" if leg.status in _FAILED_LEGS and leg.reason else ""
+    return f"  {leg.request.client_order_id}: {status}{reason}"
 
 
 def _tracking_text(tracking: G100Tracking | TrackingExcluded | None) -> str:

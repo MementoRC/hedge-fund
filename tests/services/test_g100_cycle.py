@@ -180,6 +180,18 @@ def test_all_legs_rejected_is_still_submitted(world: G100World) -> None:
     assert {leg.reason for leg in report.orders} == {"insufficient buying power"}
 
 
+def test_a_broker_error_on_submit_is_an_error_leg_and_the_status_stays_submitted(
+    world: G100World,
+) -> None:
+    world.alpaca.post_status = 400
+
+    report = world.run()
+
+    assert report.status is G100Status.SUBMITTED
+    assert SubmitStatus.ERROR in {leg.status for leg in report.orders}
+    assert all(leg.reason for leg in report.orders if leg.status is SubmitStatus.ERROR)
+
+
 def test_a_rejected_sell_skips_the_buys(world: G100World) -> None:
     world.alpaca.positions = {"SPY": 400}
     world.alpaca.reject_sides = {"sell"}

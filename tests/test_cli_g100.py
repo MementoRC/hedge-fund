@@ -82,6 +82,36 @@ def test_a_submitted_run_lists_every_leg_and_exits_0(world: G100World) -> None:
     assert result.output.count(": accepted") == 4
 
 
+def test_rejected_legs_exit_3_with_their_reason_and_a_stderr_line(world: G100World) -> None:
+    world.alpaca.reject_sides = {"buy"}
+
+    result = _at(world)
+
+    assert result.exit_code == 3
+    assert "status: submitted" in result.output
+    assert result.output.count("rejected: insufficient buying power") == 4
+    assert "g100: 4 order(s) failed; see report" in result.stderr
+
+
+def test_an_error_leg_exits_3_with_its_reason(world: G100World) -> None:
+    world.alpaca.post_status = 400
+
+    result = _at(world)
+
+    assert result.exit_code == 3
+    assert "error: " in result.output
+    assert "HTTP 400" in result.output
+    assert "g100: " in result.stderr
+    assert "order(s) failed; see report" in result.stderr
+
+
+def test_an_all_ok_submitted_run_prints_no_failure_line(world: G100World) -> None:
+    result = _at(world)
+
+    assert result.exit_code == 0
+    assert "failed" not in result.stderr
+
+
 def test_a_declined_run_exits_0(world: G100World) -> None:
     world.answer(False)
 

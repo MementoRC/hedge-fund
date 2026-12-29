@@ -947,39 +947,46 @@ def _g100_failed_legs(report: G100Report) -> int:
     return sum(1 for leg in report.orders if leg.status in _FAILED_LEGS)
 
 
-def _safe_str(value: object) -> str:
-    try:
-        return str(value)
-    except Exception:
-        return "<unprintable>"
-
-
 def _describe_cause(exc: BaseException | None) -> str:
-    """``Type: args`` with each arg rendered on its own, so no arg is repr()-escaped.
+    """``Type: str(exc)``; a ``__str__`` that raises (even SystemExit) yields ``<unprintable>``."""
+    try:
+        text = str(exc)
+    except KeyboardInterrupt:
+        raise
+    except BaseException:
+        text = "<unprintable>"
+    return f"{type(exc).__name__}: {text}"
 
-    ``str(exc)`` applies repr() to the args of a ``KeyError`` or a multi-arg exception, which
-    would escape a credential before ``_redacted`` could match it.
-    """
-    name = type(exc).__name__
-    if exc is None or not exc.args:
-        return f"{name}: {_safe_str(exc)}"
-    parts = [arg if isinstance(arg, str) else _safe_str(arg) for arg in exc.args]
-    return f"{name}: {', '.join(parts)}"
+
+def _with_other_quote(inner: str) -> str:
+    """Swap the quote escaping of a ``repr`` body: ``\\'`` becomes ``'`` and ``"`` becomes ``\\"``."""
+    return inner.replace("\\'", "'").replace('"', '\\"')
+
+
+def _escaped_variants(secret: str) -> set[str]:
+    """Every form ``secret`` can take once repr()/JSON/unicode-escape has been applied to it."""
+    bodies = {
+        repr(secret)[1:-1],
+        secret.encode("unicode_escape").decode("ascii"),
+        secret.encode("ascii", "backslashreplace").decode("ascii"),
+        json.dumps(secret)[1:-1],
+        repr(secret.encode("utf-8"))[2:-1],
+    }
+    bodies |= {_with_other_quote(body) for body in bodies}
+    return {secret, *bodies}
 
 
 def _redacted(text: str) -> str:
-    """``text`` with the value of every set ``G100_APCA_*`` / ``APCA_*`` variable masked."""
-    secrets = sorted(
-        {
-            value
-            for name, value in os.environ.items()
-            if name.startswith(_APCA_ENV_PREFIXES) and value
-        },
-        key=len,
-        reverse=True,
-    )
-    for value in secrets:
-        text = text.replace(value, "<redacted>")
+    """``text`` with every set ``G100_APCA_*`` / ``APCA_*`` value, raw or escaped, masked."""
+    variants = {
+        variant
+        for name, value in os.environ.items()
+        if name.startswith(_APCA_ENV_PREFIXES) and value
+        for variant in _escaped_variants(value)
+        if variant
+    }
+    for variant in sorted(variants, key=len, reverse=True):
+        text = text.replace(variant, "<redacted>")
     return text
 
 

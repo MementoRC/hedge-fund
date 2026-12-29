@@ -22,7 +22,6 @@ import dataclasses
 import hashlib
 import json
 import os
-import re
 import shutil
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, time, timedelta
@@ -146,6 +145,9 @@ from hedge_fund.ports.broker import BrokerError
 from hedge_fund.ports.etf_prices import EtfBarsProvider
 from hedge_fund.ports.fundamentals import FundamentalsProviderError
 from hedge_fund.ports.lock import CycleLockedError
+from hedge_fund.redaction import describe_cause as _describe_cause
+from hedge_fund.redaction import redacted as _redacted
+from hedge_fund.redaction import safe_line as _safe_line
 from hedge_fund.services.attribute import AttributeDeps, AttributionSaveError, run_attribute
 from hedge_fund.services.backtest import BacktestDeps, BacktestError, run_backtest
 from hedge_fund.services.backtest_coverage import store_coverage
@@ -209,7 +211,6 @@ _G100_EXIT: Mapping[G100Status, int] = {
     G100Status.DRY_RUN: 0,
     G100Status.VETOED: 2,
 }
-_APCA_ENV_PREFIXES = ("G100_APCA_", "APCA_")
 _OVER_BUDGET: Mapping[bool | None, str] = {None: "n/a", True: "yes", False: "no"}
 _HALT_VERDICTS: Mapping[CycleOutcome, str] = {  # one label per member of HALT_OUTCOMES
     CycleOutcome.HALTED_PREFLIGHT: "halted, preflight",
@@ -926,7 +927,7 @@ def g100_cycle(
     except G100ReportSaveError as exc:
         typer.echo(_g100_summary(exc.report, runs))
         # Redact the raw text first; repr() would escape a credential out of its own match.
-        cause = _one_line(_redacted(_describe_cause(exc.__cause__)))
+        cause = _safe_line(_describe_cause(exc.__cause__))
         typer.echo(f"error: the G100 report was not saved: {cause}", err=True)
         raise typer.Exit(1) from exc
     except G100RefusedError as exc:
@@ -947,61 +948,6 @@ def _g100_failed_legs(report: G100Report) -> int:
     return sum(1 for leg in report.orders if leg.status in _FAILED_LEGS)
 
 
-def _describe_cause(exc: BaseException | None) -> str:
-    """``Type: str(exc)``; a ``__str__`` that raises (even SystemExit) yields ``<unprintable>``."""
-    try:
-        text = str(exc)
-    except KeyboardInterrupt:
-        raise
-    except BaseException:
-        text = "<unprintable>"
-    return f"{type(exc).__name__}: {text}"
-
-
-def _with_other_quote(inner: str) -> str:
-    """Swap the quote escaping of a ``repr`` body: ``\\'`` becomes ``'`` and ``"`` becomes ``\\"``."""
-    return inner.replace("\\'", "'").replace('"', '\\"')
-
-
-def _escaped_variants(secret: str) -> set[str]:
-    """Every form ``secret`` can take once repr()/JSON/unicode-escape has been applied to it."""
-    bodies = {
-        repr(secret)[1:-1],
-        secret.encode("unicode_escape").decode("ascii"),
-        secret.encode("ascii", "backslashreplace").decode("ascii"),
-        json.dumps(secret)[1:-1],
-        repr(secret.encode("utf-8"))[2:-1],
-    }
-    bodies |= {_with_other_quote(body) for body in bodies}
-    return {secret, *bodies}
-
-
-def _redacted(text: str) -> str:
-    """``text`` with every set ``G100_APCA_*`` / ``APCA_*`` value, raw or escaped, masked."""
-    variants = {
-        variant
-        for name, value in os.environ.items()
-        if name.startswith(_APCA_ENV_PREFIXES) and value
-        for variant in _escaped_variants(value)
-        if variant
-    }
-    for variant in sorted(variants, key=len, reverse=True):
-        text = text.replace(variant, "<redacted>")
-    return text
-
-
-def _one_line(text: str) -> str:
-    """``text`` with every control character, Unicode line separator and lone surrogate escaped.
-
-    The result is one printable line (``\\n``, ``\\x1b``, ``\\u2028``, ``\\ud800``).
-    """
-    return re.sub(
-        r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]",
-        lambda m: m.group().encode("unicode_escape").decode(),
-        text,
-    )
-
-
 def _g100_summary(report: G100Report, runs: Path) -> str:
     """Status, as_of and delay, equity, the plan, every leg, any veto, tracking; the reports dir."""
     lines = [
@@ -1020,9 +966,7 @@ def _g100_summary(report: G100Report, runs: Path) -> str:
 
 def _g100_leg_line(leg: G100Leg) -> str:
     status = "not sent" if leg.status is None else leg.status.value
-    reason = (
-        f": {_one_line(_redacted(leg.reason))}" if leg.status in _FAILED_LEGS and leg.reason else ""
-    )
+    reason = f": {_safe_line(leg.reason)}" if leg.status in _FAILED_LEGS and leg.reason else ""
     return f"  {leg.request.client_order_id}: {status}{reason}"
 
 

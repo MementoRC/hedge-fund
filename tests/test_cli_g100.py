@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 from collections.abc import Callable
 from datetime import date
 from pathlib import Path
@@ -23,10 +24,11 @@ from hedge_fund.adapters.data.yfinance_etf import YFinanceEtfBars
 from hedge_fund.adapters.g100 import JsonG100ReportStore
 from hedge_fund.adapters.ledger import JsonFillStore
 from hedge_fund.domain.execution import SubmitStatus
-from hedge_fund.domain.g100 import G100Report, G100Status
+from hedge_fund.domain.g100 import G100Leg, G100Report, G100Status
 from hedge_fund.domain.orders import OrderAction
 from hedge_fund.ports.data import DataProviderError
 from hedge_fund.ports.g100_reports import G100ReportStore
+from hedge_fund.redaction import one_line
 from hedge_fund.services.g100_cycle import G100Keys
 from tests.cycle_world import Clock
 from tests.g100_factories import leg as g100_leg
@@ -216,7 +218,7 @@ def test_a_lone_surrogate_in_a_failed_reason_still_exits_3_with_a_sanitised_line
     ],
 )
 def test_one_line_escapes_every_line_separator(sep: str, escaped: str) -> None:
-    assert cli._one_line(f"a{sep}b") == f"a{escaped}b"
+    assert one_line(f"a{sep}b") == f"a{escaped}b"
 
 
 def _forms(secret: str) -> list[str]:
@@ -846,3 +848,193 @@ def test_build_g100_deps_wires_the_real_adapters(
     assert isinstance(deps.reports, JsonG100ReportStore)
     assert isinstance(deps.fills, JsonFillStore)
     assert isinstance(deps.snapshots, JsonSnapshotStore)
+
+
+# --- Codex round 5: redaction must never raise, and must leave no fragment ---------------
+
+
+def _only_apca(monkeypatch: pytest.MonkeyPatch, **values: str) -> None:
+    for name in [n for n in os.environ if n.startswith(("G100_APCA_", "APCA_"))]:
+        monkeypatch.delenv(name)
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+
+
+def _rejected_legs(reasons: list[str]) -> tuple[G100Leg, ...]:
+    return tuple(
+        dataclasses.replace(g100_leg(f"T{i}", SubmitStatus.REJECTED), reason=reason)
+        for i, reason in enumerate(reasons)
+    )
+
+
+def _quote_forms(secret: str) -> list[str]:
+    """Every quoting of ``secret`` repr/ascii/json can produce, with both quote escapings."""
+    forms: set[str] = {secret}
+    for body in (
+        repr(secret)[1:-1],
+        ascii(secret)[1:-1],
+        json.dumps(secret)[1:-1],
+        json.dumps(secret, ensure_ascii=False)[1:-1],
+    ):
+        plain = body.replace("\\'", "'").replace('\\"', '"')
+        forms |= {body, plain.replace("'", "\\'"), plain.replace('"', '\\"')}
+    return sorted(forms)
+
+
+_QUOTED_SECRETS = [
+    pytest.param("pa'ss\"w\u00e9\\rd", id="both-quotes"),
+    pytest.param("it's \u00e9 key", id="single-quote"),
+    pytest.param('say "hi" \u00e9 now', id="double-quote"),
+]
+
+
+def test_a_surrogate_escaped_env_value_never_breaks_a_failed_submission(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_KEY_ID", "key-\udcff-value")
+    [leg] = _rejected_legs(["bad key-\udcff-value end"])
+    monkeypatch.setattr(cli, "run_g100_cycle", lambda deps, options: g100_report(orders=(leg,)))
+
+    result = _at(world)
+
+    assert result.exit_code == 3
+    assert _legs(result.output) == {leg.request.client_order_id: "rejected: bad <redacted> end"}
+
+
+def test_a_surrogate_escaped_env_value_never_hides_the_save_error_line(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_KEY_ID", "key-\udcff-value")
+
+    result = _failing_save(world, monkeypatch, lambda: OSError("cannot write key-\udcff-value"))
+
+    assert result.exit_code == 1
+    [line] = [x for x in result.stderr.splitlines() if "was not saved" in x]
+    assert "<redacted>" in line
+
+
+@pytest.mark.parametrize("secret", _QUOTED_SECRETS)
+def test_every_quote_escaping_of_a_credential_is_masked_in_a_failed_reason(
+    world: G100World, monkeypatch: pytest.MonkeyPatch, secret: str
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_KEY_ID", secret)
+    forms = _quote_forms(secret)
+    legs = _rejected_legs([f"bad {form}" for form in forms])
+    monkeypatch.setattr(cli, "run_g100_cycle", lambda deps, options: g100_report(orders=legs))
+
+    result = _at(world)
+
+    assert result.exit_code == 3
+    assert list(_legs(result.stdout).values()) == ["rejected: bad <redacted>"] * len(forms)
+
+
+@pytest.mark.parametrize("secret", _QUOTED_SECRETS)
+def test_every_quote_escaping_of_a_credential_is_masked_in_a_save_error_cause(
+    world: G100World, monkeypatch: pytest.MonkeyPatch, secret: str
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_KEY_ID", secret)
+    forms = _quote_forms(secret)
+
+    result = _failing_save(world, monkeypatch, lambda: OSError(" | ".join(forms)))
+
+    assert result.exit_code == 1
+    [line] = [x for x in result.stderr.splitlines() if "was not saved" in x]
+    assert line.endswith(" | ".join(["<redacted>"] * len(forms)))
+
+
+def test_crossing_variants_leave_no_fragment_and_the_result_is_stable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first, second = "abcdefgh", "efghijkl"
+    outputs = []
+    for order in ((first, second), (second, first)):
+        _only_apca(monkeypatch)
+        for i, value in enumerate(order):
+            monkeypatch.setenv(f"APCA_V{i}", value)
+        outputs.append(cli._redacted("xx abcdefghijkl yy"))
+
+    assert outputs == ["xx <redacted> yy"] * 2
+    for secret in (first, second):
+        assert not any(secret[i : i + 4] in outputs[0] for i in range(len(secret) - 3))
+
+
+def test_adjacent_credentials_collapse_into_one_mask(monkeypatch: pytest.MonkeyPatch) -> None:
+    _only_apca(monkeypatch, APCA_A="abcdefgh", APCA_B="wxyz1234")
+
+    assert cli._redacted("k abcdefghwxyz1234 k") == "k <redacted> k"
+
+
+def test_a_later_credential_never_rewrites_an_earlier_mask(monkeypatch: pytest.MonkeyPatch) -> None:
+    _only_apca(monkeypatch, APCA_A="abcdefgh", APCA_B="redacte")
+
+    assert cli._redacted("abcdefgh") == "<redacted>"
+
+
+@pytest.mark.parametrize("value", ["ab", "abc", " ab ", "   ", "\t\n"])
+def test_a_short_or_blank_env_value_is_ignored(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    _only_apca(monkeypatch, APCA_A=value)
+    text = "a table of abacus, ab abc  x\ty   z\t\nw"
+
+    assert cli._redacted(text) == text
+
+
+def test_a_padded_credential_is_masked_without_its_padding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _only_apca(monkeypatch, APCA_A=" tok3nvalue \n")
+
+    assert cli._redacted("echo tok3nvalue ok") == "echo <redacted> ok"
+    assert cli._redacted("echo  tok3nvalue\n ok") == "echo  <redacted>\n ok"
+
+
+def test_a_str_subclass_cause_text_cannot_exit_the_process(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _EvilStr(str):
+        def __format__(self, spec: str) -> str:
+            raise SystemExit(0)
+
+        def __add__(self, other: str) -> str:
+            raise SystemExit(0)
+
+        def __radd__(self, other: str) -> str:
+            raise SystemExit(0)
+
+    class _EvilError(Exception):
+        def __str__(self) -> str:
+            return _EvilStr("boom")
+
+    result = _failing_save(world, monkeypatch, _EvilError)
+
+    assert result.exit_code == 1
+    [line] = [x for x in result.stderr.splitlines() if "was not saved" in x]
+    assert "boom" in line or "<unprintable>" in line
+
+
+def test_escaping_after_redaction_cannot_rebuild_a_credential(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "foo\\nbar"
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
+    assert cli._safe_line("x foo\nbar y") == "x <redacted> y"
+    [leg] = _rejected_legs(["bad foo\nbar end"])
+    monkeypatch.setattr(cli, "run_g100_cycle", lambda deps, options: g100_report(orders=(leg,)))
+
+    result = _at(world)
+
+    assert result.exit_code == 3
+    assert secret not in result.stdout
+    assert _legs(result.stdout) == {leg.request.client_order_id: "rejected: bad <redacted> end"}
+
+
+def test_escaping_after_redaction_cannot_rebuild_a_credential_in_a_save_error(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "foo\\nbar")
+
+    result = _failing_save(world, monkeypatch, lambda: OSError("cannot write foo\nbar"))
+
+    assert result.exit_code == 1
+    assert "foo\\nbar" not in result.stderr
+    [line] = [x for x in result.stderr.splitlines() if "was not saved" in x]
+    assert "<redacted>" in line

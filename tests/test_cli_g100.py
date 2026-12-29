@@ -143,20 +143,26 @@ def test_some_accepted_and_one_rejected_leg_exits_3_and_counts_only_the_failed(
 
 
 def test_a_rejected_sell_with_skipped_buys_counts_one_failed_leg(
-    world: G100World, monkeypatch: pytest.MonkeyPatch
+    world: G100World, monkeypatch: pytest.MonkeyPatch, keys: dict[str, str]
 ) -> None:
     orders = (
         dataclasses.replace(
             g100_leg("QQQ", SubmitStatus.REJECTED, action=OrderAction.SELL), reason="no shares"
         ),
-        g100_leg("SPY", SubmitStatus.SKIPPED),
-        g100_leg("TLT", SubmitStatus.SKIPPED),
+        dataclasses.replace(
+            g100_leg("SPY", SubmitStatus.SKIPPED),
+            reason=f"sell failed\nkey {keys['G100_APCA_API_KEY_ID']}",
+        ),
+        dataclasses.replace(
+            g100_leg("TLT", SubmitStatus.SKIPPED), reason="skipped: the sell leg was rejected"
+        ),
     )
     monkeypatch.setattr(cli, "run_g100_cycle", lambda deps, options: g100_report(orders=orders))
 
     result = _at(world)
 
     assert result.exit_code == 3
+    assert keys["G100_APCA_API_KEY_ID"] not in result.output
     assert _legs(result.output) == {
         orders[0].request.client_order_id: "rejected: no shares",
         orders[1].request.client_order_id: "skipped",
@@ -182,6 +188,50 @@ def test_a_failed_leg_reason_is_redacted_and_kept_on_one_line(
         world.alpaca.posted, "rejected: bad <redacted>\\nsecond\\tline\\x1b[0m"
     )
     assert _legs(result.stdout) == expected
+
+
+def test_a_lone_surrogate_in_a_failed_reason_still_exits_3_with_a_sanitised_line(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    leg = dataclasses.replace(g100_leg("SPY", SubmitStatus.REJECTED), reason="bad \ud800 id")
+    monkeypatch.setattr(cli, "run_g100_cycle", lambda deps, options: g100_report(orders=(leg,)))
+
+    result = _at(world)
+
+    assert result.exit_code == 3
+    assert _legs(result.output) == {leg.request.client_order_id: "rejected: bad \\ud800 id"}
+
+
+@pytest.mark.parametrize("sep", ["\u2028", "\u2029", "\x85", "\x0b", "\x0c", "\r", "\x1c"])
+def test_one_line_collapses_every_line_separator(sep: str) -> None:
+    result = cli._one_line(f"a{sep}b")
+
+    assert len(result.splitlines()) == 1
+    assert result.startswith("a")
+    assert result.endswith("b")
+
+
+def test_the_save_error_cause_is_redacted_and_kept_on_one_line(
+    world: G100World, monkeypatch: pytest.MonkeyPatch, keys: dict[str, str]
+) -> None:
+    class _Leaky(_SaveFails):
+        def save(self, report: G100Report) -> None:
+            raise OSError(f"cannot write {keys['G100_APCA_API_SECRET_KEY']}\nsecond\u2028line")
+
+    monkeypatch.setattr(
+        cli,
+        "build_g100_deps",
+        lambda root: dataclasses.replace(world.deps(), reports=_Leaky(world.deps().reports)),
+    )
+
+    result = _at(world)
+
+    assert result.exit_code == 1
+    assert keys["G100_APCA_API_SECRET_KEY"] not in result.stderr
+    [line] = [x for x in result.stderr.splitlines() if "was not saved" in x]
+    assert "<redacted>" in line
+    assert "second" in line
+    assert len(result.stderr.strip().splitlines()) == 1
 
 
 def test_a_failed_leg_reason_is_redacted_on_the_save_error_path(

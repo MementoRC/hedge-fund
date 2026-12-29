@@ -925,7 +925,8 @@ def g100_cycle(
         report = run_g100_cycle(build_g100_deps(root), options)
     except G100ReportSaveError as exc:
         typer.echo(_g100_summary(exc.report, runs))
-        typer.echo(f"error: the G100 report was not saved: {exc.__cause__!r}", err=True)
+        cause = _one_line(_redacted(repr(exc.__cause__)))
+        typer.echo(f"error: the G100 report was not saved: {cause}", err=True)
         raise typer.Exit(1) from exc
     except G100RefusedError as exc:
         _fail(f"{exc} [{exc.status.value}]; the report is under {runs}", exc)
@@ -962,9 +963,14 @@ def _redacted(text: str) -> str:
 
 
 def _one_line(text: str) -> str:
-    """``text`` with every control character escaped (``\\n``, ``\\x1b``), so it stays one line."""
+    """``text`` with every control character, Unicode line separator and lone surrogate escaped.
+
+    The result is one printable line (``\\n``, ``\\x1b``, ``\\u2028``, ``\\ud800``).
+    """
     return re.sub(
-        r"[\x00-\x1f\x7f-\x9f]", lambda m: m.group().encode("unicode_escape").decode(), text
+        r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]",
+        lambda m: m.group().encode("unicode_escape").decode(),
+        text,
     )
 
 

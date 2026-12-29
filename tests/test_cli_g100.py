@@ -234,6 +234,39 @@ def test_the_save_error_cause_is_redacted_and_kept_on_one_line(
     assert len(result.stderr.strip().splitlines()) == 1
 
 
+def test_a_save_error_cause_never_leaks_a_credential_that_repr_would_escape(
+    world: G100World, monkeypatch: pytest.MonkeyPatch, keys: dict[str, str]
+) -> None:
+    secret = "sec\\ret\nkey'\"\u2028tail"
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
+
+    class _Leaky(_SaveFails):
+        def save(self, report: G100Report) -> None:
+            raise OSError(f"cannot write {secret}")
+
+    monkeypatch.setattr(
+        cli,
+        "build_g100_deps",
+        lambda root: dataclasses.replace(world.deps(), reports=_Leaky(world.deps().reports)),
+    )
+
+    result = _at(world)
+
+    assert result.exit_code == 1
+    for form in (
+        secret,
+        repr(secret),
+        repr(secret)[1:-1],
+        secret.encode("unicode_escape").decode(),
+    ):
+        assert form not in result.stderr
+        assert form not in result.stdout
+    assert "sec\\\\ret" not in result.stderr
+    [line] = [x for x in result.stderr.splitlines() if "was not saved" in x]
+    assert "<redacted>" in line
+    assert len(result.stderr.strip().splitlines()) == 1
+
+
 def test_a_failed_leg_reason_is_redacted_on_the_save_error_path(
     world: G100World, monkeypatch: pytest.MonkeyPatch, keys: dict[str, str]
 ) -> None:

@@ -925,7 +925,8 @@ def g100_cycle(
         report = run_g100_cycle(build_g100_deps(root), options)
     except G100ReportSaveError as exc:
         typer.echo(_g100_summary(exc.report, runs))
-        cause = _one_line(_redacted(repr(exc.__cause__)))
+        # Redact the raw text first; repr() would escape a credential out of its own match.
+        cause = _one_line(_redacted(f"{type(exc.__cause__).__name__}: {exc.__cause__}"))
         typer.echo(f"error: the G100 report was not saved: {cause}", err=True)
         raise typer.Exit(1) from exc
     except G100RefusedError as exc:

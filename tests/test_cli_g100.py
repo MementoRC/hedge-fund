@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+from collections.abc import Callable
 from datetime import date
 from pathlib import Path
 
@@ -265,6 +266,74 @@ def test_a_save_error_cause_never_leaks_a_credential_that_repr_would_escape(
     [line] = [x for x in result.stderr.splitlines() if "was not saved" in x]
     assert "<redacted>" in line
     assert len(result.stderr.strip().splitlines()) == 1
+
+
+_SAVE_SECRET = "sec\\ret\nkey'\"\u2028tail"
+
+
+@pytest.mark.parametrize(
+    "make_cause",
+    [
+        lambda s: KeyError(s),
+        lambda s: ValueError("ctx", s),
+        lambda s: OSError(5, s),
+    ],
+    ids=["KeyError", "ValueError-two-args", "OSError-errno"],
+)
+def test_a_save_error_cause_with_repr_escaping_args_never_leaks_a_credential(
+    world: G100World, monkeypatch: pytest.MonkeyPatch, make_cause: Callable[[str], Exception]
+) -> None:
+    secret = _SAVE_SECRET
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
+
+    class _Leaky(_SaveFails):
+        def save(self, report: G100Report) -> None:
+            raise make_cause(secret)
+
+    monkeypatch.setattr(
+        cli,
+        "build_g100_deps",
+        lambda root: dataclasses.replace(world.deps(), reports=_Leaky(world.deps().reports)),
+    )
+
+    result = _at(world)
+
+    assert result.exit_code == 1
+    for form in (
+        secret,
+        repr(secret),
+        repr(secret)[1:-1],
+        secret.encode("unicode_escape").decode(),
+    ):
+        assert form not in result.stderr
+        assert form not in result.stdout
+    assert "sec\\\\ret" not in result.stderr
+    [line] = [x for x in result.stderr.splitlines() if "was not saved" in x]
+    assert "<redacted>" in line
+
+
+def test_a_save_error_cause_whose_str_raises_still_reports_the_save_error(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _UnprintableError(Exception):
+        def __str__(self) -> str:
+            raise RuntimeError("boom")
+
+    class _Broken(_SaveFails):
+        def save(self, report: G100Report) -> None:
+            raise _UnprintableError
+
+    monkeypatch.setattr(
+        cli,
+        "build_g100_deps",
+        lambda root: dataclasses.replace(world.deps(), reports=_Broken(world.deps().reports)),
+    )
+
+    result = _at(world)
+
+    assert result.exit_code == 1
+    [line] = [x for x in result.stderr.splitlines() if "was not saved" in x]
+    assert "<unprintable>" in line
 
 
 def test_a_failed_leg_reason_is_redacted_on_the_save_error_path(

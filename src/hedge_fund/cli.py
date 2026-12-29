@@ -926,7 +926,7 @@ def g100_cycle(
     except G100ReportSaveError as exc:
         typer.echo(_g100_summary(exc.report, runs))
         # Redact the raw text first; repr() would escape a credential out of its own match.
-        cause = _one_line(_redacted(f"{type(exc.__cause__).__name__}: {exc.__cause__}"))
+        cause = _one_line(_redacted(_describe_cause(exc.__cause__)))
         typer.echo(f"error: the G100 report was not saved: {cause}", err=True)
         raise typer.Exit(1) from exc
     except G100RefusedError as exc:
@@ -945,6 +945,26 @@ def g100_cycle(
 
 def _g100_failed_legs(report: G100Report) -> int:
     return sum(1 for leg in report.orders if leg.status in _FAILED_LEGS)
+
+
+def _safe_str(value: object) -> str:
+    try:
+        return str(value)
+    except Exception:
+        return "<unprintable>"
+
+
+def _describe_cause(exc: BaseException | None) -> str:
+    """``Type: args`` with each arg rendered on its own, so no arg is repr()-escaped.
+
+    ``str(exc)`` applies repr() to the args of a ``KeyError`` or a multi-arg exception, which
+    would escape a credential before ``_redacted`` could match it.
+    """
+    name = type(exc).__name__
+    if exc is None or not exc.args:
+        return f"{name}: {_safe_str(exc)}"
+    parts = [arg if isinstance(arg, str) else _safe_str(arg) for arg in exc.args]
+    return f"{name}: {', '.join(parts)}"
 
 
 def _redacted(text: str) -> str:

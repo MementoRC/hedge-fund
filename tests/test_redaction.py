@@ -54,6 +54,20 @@ def test_r6_long_self_overlapping_text_is_redacted_in_bounded_time_and_memory(
     assert peak < 20_000_000, f"peak {peak} bytes: every overlapping hit was stored"
 
 
+def test_r7_long_self_overlapping_credential_is_redacted_in_linear_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "a" * 4000)
+    text = "a" * 1_000_000
+
+    started = time.monotonic()
+    out = redacted(text)
+    elapsed = time.monotonic() - started
+
+    assert out == "<redacted>"
+    assert elapsed < 2, f"{elapsed:.1f}s: overlapping hits are rescanned one char at a time"
+
+
 def test_r6_long_repeated_secret_is_redacted_in_bounded_memory(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

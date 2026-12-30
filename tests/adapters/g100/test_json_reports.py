@@ -136,6 +136,61 @@ def test_r6_a_non_str_failed_leg_reason_is_a_validation_value_error(tmp_path: Pa
         store.save(report(orders=(bad,)))
 
 
+def test_r7_a_credential_inside_operational_fields_leaves_them_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "-buy-")  # inside every buy client order ID
+    original = _full()
+    store = JsonG100ReportStore(tmp_path)
+
+    store.save(original)
+
+    assert store.load_all() == (original,)
+
+
+def test_r7_a_credential_that_is_a_json_escape_tail_does_not_break_the_saved_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "u00e9")
+    original = report(error="RuntimeError: caf\u00e9")
+    store = JsonG100ReportStore(tmp_path)
+
+    store.save(original)
+
+    [path] = (tmp_path / "runs").glob("*.json")
+    text = path.read_text(encoding="utf-8")
+    assert "u00e9" not in text
+    assert json.loads(text)["error"] == "RuntimeError: caf\u00e9"
+    assert store.load_all() == (original,)
+
+
+def test_r7_a_credential_equal_to_a_required_key_keeps_every_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "client_order_id")
+    original = _full()
+    store = JsonG100ReportStore(tmp_path)
+
+    store.save(original)
+
+    [path] = (tmp_path / "runs").glob("*.json")
+    assert '"client_order_id"' in path.read_text(encoding="utf-8")
+    assert store.load_all() == (original,)
+
+
+@pytest.mark.parametrize("reason", [date(2025, 3, 31), 1.5], ids=["date", "float"])
+def test_r7_a_non_str_failed_leg_reason_is_refused_whatever_it_serializes_to(
+    tmp_path: Path, reason: Any
+) -> None:
+    bad = dataclasses.replace(leg("SPY", SubmitStatus.REJECTED), reason=reason)
+    store = JsonG100ReportStore(tmp_path)
+
+    with pytest.raises(ValueError, match=r"G100 report would not decode"):
+        store.save(report(orders=(bad,)))
+
+    assert not (tmp_path / "runs").exists() or not list((tmp_path / "runs").glob("*.json"))
+
+
 def test_the_flags_and_an_excluded_tracking_block_round_trip(tmp_path: Path) -> None:
     flagged = report(
         dry_run=True,

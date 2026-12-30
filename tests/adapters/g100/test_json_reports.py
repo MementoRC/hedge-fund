@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import os
@@ -69,6 +70,31 @@ def test_a_full_report_round_trips(tmp_path: Path) -> None:
     store.save(_full())
 
     assert store.load_all() == (_full(),)
+
+
+def test_a_saved_report_masks_a_credential_echoed_in_a_failed_leg_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "pa'ss\"w\u00e9\\rd key"
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
+    forms = [secret, repr(secret), json.dumps(secret), ascii(secret), json.dumps(secret)[1:-1]]
+    rejected = dataclasses.replace(
+        leg("SPY", SubmitStatus.REJECTED), reason="bad " + " ; ".join(forms) + " end"
+    )
+    store = JsonG100ReportStore(tmp_path)
+
+    store.save(report(orders=(rejected,)))
+
+    [path] = (tmp_path / "runs").glob("*.json")
+    text = path.read_text(encoding="utf-8")
+    for form in forms:
+        assert form not in text
+        assert json.dumps(form)[1:-1] not in text
+    [saved] = store.load_all()
+    [saved_leg] = saved.orders
+    assert saved_leg.reason is not None
+    assert saved_leg.reason.startswith("bad <redacted>")
+    assert saved_leg.reason.endswith(" end")
 
 
 def test_the_flags_and_an_excluded_tracking_block_round_trip(tmp_path: Path) -> None:

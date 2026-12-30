@@ -10,6 +10,7 @@ it is dropped on load once ``<as_of>_<start>.json`` exists.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from collections.abc import Mapping
 from datetime import UTC, date
@@ -36,6 +37,7 @@ from hedge_fund.domain.g100 import (
 )
 from hedge_fund.domain.orders import Holding, Order, OrderAction, OrderPlan
 from hedge_fund.domain.risk import Violation
+from hedge_fund.redaction import redacted
 
 G100_RUNS_DIR = "runs"
 UNRESOLVED = "unresolved"
@@ -73,7 +75,11 @@ class JsonG100ReportStore:
         return self._dir / f"{day}_{stamp}{suffix}"
 
     def _write(self, path: Path, report: G100Report, what: str) -> None:
-        encoded = jsonable(report)
+        masked = tuple(
+            leg if leg.reason is None else dataclasses.replace(leg, reason=redacted(leg.reason))
+            for leg in report.orders
+        )
+        encoded = jsonable(dataclasses.replace(report, orders=masked))
         try:
             decode_g100_report(json.loads(json.dumps(encoded, allow_nan=False)))
         except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:

@@ -1,0 +1,113 @@
+"""redaction.redacted: Codex round-6 findings (mask rebuild, memory, surrogates, hostile str)."""
+
+from __future__ import annotations
+
+import time
+import tracemalloc
+
+import pytest
+
+from hedge_fund.redaction import redacted
+
+
+def test_r6_mask_does_not_rebuild_another_configured_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_KEY_ID", "sekret-one")
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "acted>")
+
+    out = redacted("key=sekret-one")
+
+    assert "sekret-one" not in out
+    assert "acted>" not in out
+
+
+def test_r6_mask_prefix_value_is_not_rebuilt_across_the_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_KEY_ID", "sekret-one")
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "x<red")
+
+    out = redacted("x" + "sekret-one")
+
+    assert "x<red" not in out
+    assert "sekret-one" not in out
+
+
+def test_r6_long_self_overlapping_text_is_redacted_in_bounded_time_and_memory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "aaaa")
+    text = "a" * 1_000_000
+
+    tracemalloc.start()
+    started = time.monotonic()
+    try:
+        out = redacted(text)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    elapsed = time.monotonic() - started
+
+    assert "aaaa" not in out
+    assert elapsed < 5
+    assert peak < 20_000_000, f"peak {peak} bytes: every overlapping hit was stored"
+
+
+def test_r6_long_repeated_secret_is_redacted_in_bounded_memory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "s3cr3t-value"
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
+    text = (secret + " ") * 200_000
+
+    tracemalloc.start()
+    try:
+        out = redacted(text)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert secret not in out
+    assert peak < 20_000_000, f"peak {peak} bytes"
+
+
+def test_r6_surrogate_escaped_credential_byte_form_is_masked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "pa\udcffss-word"
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
+    byte_form = repr(secret.encode("utf-8", "surrogateescape"))[2:-1]
+
+    out = redacted(f"echo {byte_form} done")
+
+    assert byte_form not in out
+
+
+class _Hostile(str):
+    def find(self, *args: object) -> int:  # type: ignore[override]
+        raise SystemExit(1)
+
+    def __contains__(self, item: object) -> bool:
+        raise SystemExit(1)
+
+    def __getitem__(self, item: object) -> str:  # type: ignore[override]
+        raise SystemExit(1)
+
+    def __iter__(self):  # type: ignore[no-untyped-def]
+        raise SystemExit(1)
+
+
+def test_r6_hostile_str_subclass_does_not_escape_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "hunter2-secret"
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
+
+    try:
+        out = redacted(_Hostile(f"leak {secret}"))
+    except SystemExit:
+        pytest.fail("SystemExit escaped redacted()")
+
+    assert type(out) is str
+    assert secret not in out

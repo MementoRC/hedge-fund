@@ -97,6 +97,44 @@ def test_a_saved_report_masks_a_credential_echoed_in_a_failed_leg_reason(
     assert saved_leg.reason.endswith(" end")
 
 
+def test_r6_a_saved_report_masks_a_credential_in_the_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "err-secret-value")
+    store = JsonG100ReportStore(tmp_path)
+
+    store.save(report(error="RuntimeError: rejected key err-secret-value"))
+
+    [path] = (tmp_path / "runs").glob("*.json")
+    assert "err-secret-value" not in path.read_text(encoding="utf-8")
+
+
+def test_r6_json_escaping_does_not_rebuild_a_credential_in_the_saved_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "ab\\ncd-key"  # a literal backslash-n inside the credential
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
+    rebuilt = dataclasses.replace(
+        leg("SPY", SubmitStatus.REJECTED), reason="bad ab\ncd-key end"  # a real newline
+    )
+    store = JsonG100ReportStore(tmp_path)
+
+    store.save(report(orders=(rebuilt,)))
+
+    [path] = (tmp_path / "runs").glob("*.json")
+    text = path.read_text(encoding="utf-8")
+    assert secret not in text
+    assert json.dumps(secret)[1:-1] not in text
+
+
+def test_r6_a_non_str_failed_leg_reason_is_a_validation_value_error(tmp_path: Path) -> None:
+    bad = dataclasses.replace(leg("SPY", SubmitStatus.REJECTED), reason=123)  # type: ignore[arg-type]
+    store = JsonG100ReportStore(tmp_path)
+
+    with pytest.raises(ValueError):
+        store.save(report(orders=(bad,)))
+
+
 def test_the_flags_and_an_excluded_tracking_block_round_trip(tmp_path: Path) -> None:
     flagged = report(
         dry_run=True,

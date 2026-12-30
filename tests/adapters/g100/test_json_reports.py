@@ -101,6 +101,8 @@ def test_a_saved_report_masks_a_credential_echoed_in_a_failed_leg_reason(
 def test_r6_a_saved_report_masks_a_credential_in_the_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    for name in [n for n in os.environ if n.startswith(("APCA_", "G100_APCA_"))]:
+        monkeypatch.delenv(name)  # an inherited credential must not change the masked text
     monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "err-secret-value")
     store = JsonG100ReportStore(tmp_path)
 

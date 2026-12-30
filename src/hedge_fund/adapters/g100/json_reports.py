@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 from collections.abc import Mapping
 from datetime import UTC, date
 from pathlib import Path
@@ -42,6 +43,7 @@ from hedge_fund.redaction import json_safe
 G100_RUNS_DIR = "runs"
 UNRESOLVED = "unresolved"
 INTENT_SUFFIX = ".intent.json"
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
 class JsonG100ReportStore:
@@ -80,10 +82,17 @@ class JsonG100ReportStore:
             masked = tuple(
                 dataclasses.replace(leg, reason=_diagnostic(leg.reason)) for leg in report.orders
             )
+            tracking = report.tracking
+            if isinstance(tracking, TrackingExcluded):
+                tracking = dataclasses.replace(tracking, reason=json_safe(_str(tracking.reason)))
             encoded = jsonable(
-                dataclasses.replace(report, orders=masked, error=_diagnostic(report.error))
+                dataclasses.replace(
+                    report, orders=masked, error=_diagnostic(report.error), tracking=tracking
+                )
             )
             body = json.dumps(encoded, indent=2, allow_nan=False, ensure_ascii=False)
+            # a lone surrogate (an operational field) would not encode as UTF-8: JSON-escape it
+            body = _LONE_SURROGATE.sub(lambda m: f"\\u{ord(m.group()):04x}", body)
             decode_g100_report(json.loads(body))
         except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:
             raise ValueError(
@@ -162,13 +171,13 @@ def _diagnostic(value: Any) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str):
-        raise TypeError(f"expected a string or None, got {value!r}")
+        raise TypeError(f"expected a string or None, got {type(value).__name__}")
     return json_safe(value)
 
 
 def _str(value: Any) -> str:
     if not isinstance(value, str):
-        raise TypeError(f"expected a string, got {value!r}")
+        raise TypeError(f"expected a string, got {type(value).__name__}")
     return value
 
 

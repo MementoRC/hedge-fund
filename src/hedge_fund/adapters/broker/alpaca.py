@@ -23,6 +23,7 @@ from hedge_fund.domain.execution import Account, OrderRequest, SubmitResult, Sub
 from hedge_fund.domain.ledger import OrderState, OrderStatus
 from hedge_fund.domain.orders import Holding, OrderAction
 from hedge_fund.ports.broker import BrokerError, OrderDataError
+from hedge_fund.redaction import redacted
 
 BASE_URL = "https://paper-api.alpaca.markets"
 KEY_ID_ENV = "APCA_API_KEY_ID"
@@ -183,7 +184,7 @@ class AlpacaPaperBroker:
         )
         status = response.status_code
         if status == 200:
-            order_id = _order_id(_json(response, what), what)
+            order_id = self._clean_id(_order_id(_json(response, what), what), what)
             return _result(request, SubmitStatus.ACCEPTED, broker_order_id=order_id)
         if status == 403:
             return _result(request, SubmitStatus.REJECTED, reason=_reason(response))
@@ -242,9 +243,20 @@ class AlpacaPaperBroker:
         order_id, order_status, filled = _existing_order(
             _json(response, what), client_order_id, what
         )
+        order_id = self._clean_id(order_id, what)
         if order_status in _DEAD_STATUSES and filled == 0:
             return _result(request, SubmitStatus.REJECTED, reason=f"existing order {order_status}")
         return _result(request, SubmitStatus.DUPLICATE, broker_order_id=order_id)
+
+    def _clean_id(self, order_id: str, what: str) -> str:
+        """``order_id``, refused (never rewritten, never quoted) if it echoes a credential.
+
+        The credentials are this broker's own keys and the ``G100_APCA_*`` ones; the stock
+        ``APCA_*`` names are never read here.
+        """
+        if any(key in order_id for key in self._headers.values()) or redacted(order_id) != order_id:
+            raise BrokerError(f"{what}: the order id echoes a credential")
+        return order_id
 
     def _get_json(self, path: str) -> Any:
         """Parsed body of a GET that must answer 200."""

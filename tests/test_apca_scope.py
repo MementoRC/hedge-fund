@@ -88,6 +88,15 @@ def test_apca_scope_a_g100_intent_save_never_reads_the_stock_secret(
     assert STOCK_NAME not in environ.reads
 
 
+def test_apca_scope_explicit_names_are_the_only_ones_read(environ: _RecordingEnviron) -> None:
+    text = f"{STOCK_SECRET} and {G100_SECRET}"
+
+    assert redacted(text, [STOCK_NAME, "APCA_NOT_SET"]) == f"<redacted> and {G100_SECRET}"
+    assert json_safe(text, [STOCK_NAME]) == f"<redacted> and {G100_SECRET}"
+    assert safe_line(text, [STOCK_NAME]) == f"<redacted> and {G100_SECRET}"
+    assert "G100_APCA_API_SECRET_KEY" not in environ.reads
+
+
 class _Response:
     status_code = 200
 

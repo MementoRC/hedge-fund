@@ -761,7 +761,9 @@ _KEYS = {
 
 
 def _leak(world: G100World) -> None:
-    world.fresh_error = DataProviderError("401 for " + " and ".join(_KEYS.values()))
+    # only the G100 pair is masked: a G100 run never reads the stock APCA_* values
+    g100_values = [v for name, v in _KEYS.items() if name.startswith("G100_")]
+    world.fresh_error = DataProviderError("401 for " + " and ".join(g100_values))
 
 
 @pytest.fixture
@@ -803,7 +805,7 @@ def test_an_exception_quoting_a_key_is_redacted(world: G100World, keys: dict[str
 
     assert result.exit_code == 1
     assert "DataProviderError: 401 for <redacted> and <redacted>" in result.stderr
-    assert result.stderr.count("<redacted>") == len(keys)
+    assert result.stderr.count("<redacted>") == 2
 
 
 def test_the_real_key_refusals_never_print_the_key_values(
@@ -950,7 +952,7 @@ def test_crossing_variants_leave_no_fragment_and_the_result_is_stable(
     for order in ((first, second), (second, first)):
         _only_apca(monkeypatch)
         for i, value in enumerate(order):
-            monkeypatch.setenv(f"APCA_V{i}", value)
+            monkeypatch.setenv(f"G100_APCA_V{i}", value)
         outputs.append(cli._redacted("xx abcdefghijkl yy"))
 
     assert outputs == ["xx <redacted> yy"] * 2
@@ -959,13 +961,13 @@ def test_crossing_variants_leave_no_fragment_and_the_result_is_stable(
 
 
 def test_adjacent_credentials_collapse_into_one_mask(monkeypatch: pytest.MonkeyPatch) -> None:
-    _only_apca(monkeypatch, APCA_A="abcdefgh", APCA_B="wxyz1234")
+    _only_apca(monkeypatch, G100_APCA_A="abcdefgh", G100_APCA_B="wxyz1234")
 
     assert cli._redacted("k abcdefghwxyz1234 k") == "k <redacted> k"
 
 
 def test_a_later_credential_never_rewrites_an_earlier_mask(monkeypatch: pytest.MonkeyPatch) -> None:
-    _only_apca(monkeypatch, APCA_A="abcdefgh", APCA_B="redacte")
+    _only_apca(monkeypatch, G100_APCA_A="abcdefgh", G100_APCA_B="redacte")
 
     out = cli._redacted("abcdefgh")
 
@@ -976,7 +978,7 @@ def test_a_later_credential_never_rewrites_an_earlier_mask(monkeypatch: pytest.M
 
 @pytest.mark.parametrize("value", ["ab", "abc", " ab ", "   ", "\t\n"])
 def test_a_short_or_blank_env_value_is_ignored(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
-    _only_apca(monkeypatch, APCA_A=value)
+    _only_apca(monkeypatch, G100_APCA_A=value)
     text = "a table of abacus, ab abc  x\ty   z\t\nw"
 
     assert cli._redacted(text) == text
@@ -985,7 +987,7 @@ def test_a_short_or_blank_env_value_is_ignored(monkeypatch: pytest.MonkeyPatch, 
 def test_a_padded_credential_is_masked_without_its_padding(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _only_apca(monkeypatch, APCA_A=" tok3nvalue \n")
+    _only_apca(monkeypatch, G100_APCA_A=" tok3nvalue \n")
 
     assert cli._redacted("echo tok3nvalue ok") == "echo <redacted> ok"
     assert cli._redacted("echo  tok3nvalue\n ok") == "echo  <redacted>\n ok"

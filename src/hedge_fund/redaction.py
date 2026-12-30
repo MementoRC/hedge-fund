@@ -1,7 +1,8 @@
 """Masking of the Alpaca credentials in text that is printed or saved.
 
-Reads ``G100_APCA_*`` / ``APCA_*`` from the environment, so it lives outside ``engine/``. Every
-function is total: a credential that cannot be escaped one way is still masked the other ways.
+Reads ``G100_APCA_*`` (or the env var names the caller passes) from the environment, never the
+stock ``APCA_*``, so it lives outside ``engine/``. Every function is total: a credential that
+cannot be escaped one way is still masked the other ways.
 """
 
 from __future__ import annotations
@@ -11,9 +12,9 @@ import heapq
 import json
 import os
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 
-_APCA_ENV_PREFIXES = ("G100_APCA_", "APCA_")
+_G100_ENV_PREFIX = "G100_APCA_"
 _MIN_SECRET_LENGTH = 4
 MASK = "<redacted>"
 
@@ -43,11 +44,21 @@ def _escaped_variants(secret: str) -> set[str]:
     return variants
 
 
-def _secret_variants() -> list[str]:
-    """Every raw and escaped form of every set credential, in a fixed order."""
+def g100_credential_names() -> list[str]:
+    """The ``G100_APCA_*`` names set in the environment. Names only: no value is read."""
+    return [name for name in os.environ if name.startswith(_G100_ENV_PREFIX)]
+
+
+def _secret_variants(names: Iterable[str] | None = None) -> list[str]:
+    """Every raw and escaped form of the credentials in the env vars ``names``, in a fixed order.
+
+    ``names`` defaults to the ``G100_APCA_*`` names; a name that is not set is skipped. Only
+    these names are read, so the stock ``APCA_*`` secret is never touched unless named.
+    """
     found: set[str] = set()
-    for name, value in os.environ.items():
-        if not name.startswith(_APCA_ENV_PREFIXES):
+    for name in g100_credential_names() if names is None else names:
+        value = os.environ.get(name)
+        if value is None:
             continue
         for base in {value, value.strip()}:
             if len(base.strip()) >= _MIN_SECRET_LENGTH:
@@ -144,35 +155,45 @@ def _masked_with(text: str, variants: list[str], mask: str) -> str:
     return "".join(pieces)
 
 
-def redacted(text: str) -> str:
-    """``text`` with every set credential, raw or escaped, replaced by one ``<redacted>`` per run.
+def _holds_any(text: str, variants: list[str]) -> bool:
+    return any(variant in text for variant in variants)
 
-    The mask must not hold or rebuild a credential with its neighbours: another mask is tried
-    then, and if none is safe the whole text is dropped.
-    """
-    plain = str.__str__(text)  # an exact str: a subclass override is never called
-    variants = _secret_variants()
+
+def _redact(plain: str, variants: list[str]) -> str:
     for mask in _MASKS:
         out = _masked_with(plain, variants, mask)
-        if not any(variant in out for variant in variants):
+        if not _holds_any(out, variants):
             return out
     return ""
 
 
-def json_safe(text: str) -> str:
-    """``text`` redacted, or wholly masked if its JSON string form still holds a credential.
+def redacted(text: str, names: Iterable[str] | None = None) -> str:
+    """``text`` with every set credential, raw or escaped, replaced by one ``<redacted>`` per run.
 
-    The form is ``json.dumps(..., ensure_ascii=False)``, as the report writer emits it. JSON
-    escaping can rebuild a credential from text that held none; the masks are tried in turn
-    and the empty string, which encodes to nothing, is the last resort.
+    The credentials are those of the env vars ``names`` (default: the ``G100_APCA_*`` ones).
+    The mask must not hold or rebuild a credential with its neighbours: another mask is tried
+    then, and if none is safe the whole text is dropped.
     """
-    # a lone surrogate would not encode as UTF-8: spell it out as text
-    plain = redacted(str.__str__(text).encode("utf-8", "backslashreplace").decode("utf-8"))
-    variants = _secret_variants()
+    # an exact str: a subclass override is never called
+    return _redact(str.__str__(text), _secret_variants(names))
+
+
+def json_safe(text: str, names: Iterable[str] | None = None) -> str:
+    """``text`` redacted, or wholly masked if its JSON string still holds a credential.
+
+    Redaction runs on the raw text (a lone surrogate may be part of a credential), then lone
+    surrogates are spelled out so the text encodes as UTF-8. The string is checked as the
+    report writer emits it, ``json.dumps(..., ensure_ascii=False)`` with its quotes, once per
+    candidate: JSON escaping can rebuild a credential from text that held none, so the masks
+    are tried in turn and the empty string is the last resort.
+    """
+    variants = _secret_variants(names)
+    plain = _redact(str.__str__(text), variants)
+    plain = plain.encode("utf-8", "backslashreplace").decode("utf-8")
     return next(
         candidate
         for candidate in (plain, *_MASKS, "")
-        if not any(v in json.dumps(candidate, ensure_ascii=False)[1:-1] for v in variants)
+        if not _holds_any(json.dumps(candidate, ensure_ascii=False), variants)
     )
 
 
@@ -188,9 +209,9 @@ def one_line(text: str) -> str:
     )
 
 
-def safe_line(text: str) -> str:
+def safe_line(text: str, names: Iterable[str] | None = None) -> str:
     """One printable line with no credential: the escaping cannot rebuild what was masked."""
-    return redacted(one_line(redacted(text)))
+    return redacted(one_line(redacted(text, names)), names)
 
 
 def describe_cause(exc: BaseException | None) -> str:

@@ -6,6 +6,7 @@ function is total: a credential that cannot be escaped one way is still masked t
 
 from __future__ import annotations
 
+import functools
 import heapq
 import json
 import os
@@ -54,30 +55,81 @@ def _secret_variants() -> list[str]:
     return sorted(found)
 
 
+@functools.lru_cache(maxsize=256)
+def _smallest_period(pattern: str) -> int:
+    """The smallest ``p`` with ``pattern[i] == pattern[i + p]`` throughout (KMP failure function)."""
+    fail = [0] * len(pattern)
+    for i in range(1, len(pattern)):
+        k = fail[i - 1]
+        while k and pattern[i] != pattern[k]:
+            k = fail[k - 1]
+        fail[i] = k + (pattern[i] == pattern[k])
+    return len(pattern) - fail[-1]
+
+
+def _periodic_end(text: str, start: int, period: int, known: int) -> int:
+    """The end of the longest ``period``-periodic stretch of ``text`` from ``start``.
+
+    ``text[start:known]`` is already known to be periodic. Compares slices in doubling steps, then
+    bisects, so a long stretch costs a handful of C-speed comparisons.
+    """
+    size = len(text)
+    good, step = known, 64
+    while good < size:
+        high = min(good + step, size)
+        if text[good:high] != text[good - period : high - period]:
+            break
+        good, step = high, step * 2
+    else:
+        return size
+    while high - good > 1:
+        mid = (good + high) // 2
+        if text[good:mid] == text[good - period : mid - period]:
+            good = mid
+        else:
+            high = mid
+    return good
+
+
+def _next_hit(text: str, variant: str, at: int) -> tuple[int, int, int] | None:
+    """The first hit of ``variant`` from ``at``: ``(start, end, last_start)``.
+
+    A run of hits spaced by the variant's smallest period is one hit (they overlap, so their
+    union is one span); the next search starts after the run's last hit, never one char on.
+    """
+    start = text.find(variant, at)
+    if start == -1:
+        return None
+    size, period = len(variant), _smallest_period(variant)
+    if period == size:
+        return start, start + size, start
+    extra = (_periodic_end(text, start, period, start + size) - start - size) // period
+    return start, start + size + extra * period, start + extra * period
+
+
 def _merged_spans(text: str, variants: list[str]) -> Iterator[tuple[int, int]]:
     """The spans of ``text`` covered by any variant (overlaps included), merged when touching.
 
     Hits are merged as they are found (a heap of each variant's next hit), never all stored.
     """
-    heap: list[tuple[int, str]] = []
+    heap: list[tuple[int, int, int, str]] = []
     for variant in variants:
-        at = text.find(variant)
-        if at != -1:
-            heap.append((at, variant))
+        hit = _next_hit(text, variant, 0)
+        if hit is not None:
+            heap.append((*hit, variant))
     heapq.heapify(heap)
     current: tuple[int, int] | None = None
     while heap:
-        start, variant = heapq.heappop(heap)
-        end = start + len(variant)
+        start, end, last, variant = heapq.heappop(heap)
         if current is not None and start <= current[1]:
             current = (current[0], max(end, current[1]))
         else:
             if current is not None:
                 yield current
             current = (start, end)
-        nxt = text.find(variant, start + 1)
-        if nxt != -1:
-            heapq.heappush(heap, (nxt, variant))
+        hit = _next_hit(text, variant, last + 1)
+        if hit is not None:
+            heapq.heappush(heap, (*hit, variant))
     if current is not None:
         yield current
 
@@ -105,6 +157,23 @@ def redacted(text: str) -> str:
         if not any(variant in out for variant in variants):
             return out
     return ""
+
+
+def json_safe(text: str) -> str:
+    """``text`` redacted, or wholly masked if its JSON string form still holds a credential.
+
+    The form is ``json.dumps(..., ensure_ascii=False)``, as the report writer emits it. JSON
+    escaping can rebuild a credential from text that held none; the masks are tried in turn
+    and the empty string, which encodes to nothing, is the last resort.
+    """
+    # a lone surrogate would not encode as UTF-8: spell it out as text
+    plain = redacted(str.__str__(text).encode("utf-8", "backslashreplace").decode("utf-8"))
+    variants = _secret_variants()
+    return next(
+        candidate
+        for candidate in (plain, *_MASKS, "")
+        if not any(v in json.dumps(candidate, ensure_ascii=False)[1:-1] for v in variants)
+    )
 
 
 def one_line(text: str) -> str:

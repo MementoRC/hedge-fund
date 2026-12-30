@@ -37,7 +37,7 @@ from hedge_fund.domain.g100 import (
 )
 from hedge_fund.domain.orders import Holding, Order, OrderAction, OrderPlan
 from hedge_fund.domain.risk import Violation
-from hedge_fund.redaction import redacted
+from hedge_fund.redaction import json_safe
 
 G100_RUNS_DIR = "runs"
 UNRESOLVED = "unresolved"
@@ -75,17 +75,15 @@ class JsonG100ReportStore:
         return self._dir / f"{day}_{stamp}{suffix}"
 
     def _write(self, path: Path, report: G100Report, what: str) -> None:
-        masked = tuple(
-            dataclasses.replace(leg, reason=redacted(leg.reason))
-            if isinstance(leg.reason, str)
-            else leg  # a non-str reason fails the decode check below
-            for leg in report.orders
-        )
-        error = redacted(report.error) if isinstance(report.error, str) else report.error
-        encoded = jsonable(dataclasses.replace(report, orders=masked, error=error))
         try:
-            # JSON escaping can rebuild a credential, so the serialized text is masked too.
-            body = redacted(json.dumps(encoded, indent=2, allow_nan=False))
+            # Only the diagnostic text can hold a credential: every other field is written as is.
+            masked = tuple(
+                dataclasses.replace(leg, reason=_diagnostic(leg.reason)) for leg in report.orders
+            )
+            encoded = jsonable(
+                dataclasses.replace(report, orders=masked, error=_diagnostic(report.error))
+            )
+            body = json.dumps(encoded, indent=2, allow_nan=False, ensure_ascii=False)
             decode_g100_report(json.loads(body))
         except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:
             raise ValueError(
@@ -157,6 +155,15 @@ def decode_g100_report(obj: Mapping[str, Any]) -> G100Report:
         failed_stage=_optional_str(obj["failed_stage"]),
         error=_optional_str(obj["error"]),
     )
+
+
+def _diagnostic(value: Any) -> str | None:
+    """A reason or error made safe to write; anything but None or a str is refused (TypeError)."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TypeError(f"expected a string or None, got {value!r}")
+    return json_safe(value)
 
 
 def _str(value: Any) -> str:

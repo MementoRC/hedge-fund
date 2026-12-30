@@ -40,14 +40,15 @@ def test_r6_long_self_overlapping_text_is_redacted_in_bounded_time_and_memory(
     monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "aaaa")
     text = "a" * 1_000_000
 
-    tracemalloc.start()
     started = time.monotonic()
+    out = redacted(text)
+    elapsed = time.monotonic() - started
+    tracemalloc.start()  # tracing slows code several-fold: memory is measured in its own call
     try:
-        out = redacted(text)
+        redacted(text)
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
-    elapsed = time.monotonic() - started
 
     assert "aaaa" not in out
     assert elapsed < 5
@@ -66,6 +67,40 @@ def test_r7_long_self_overlapping_credential_is_redacted_in_linear_time(
 
     assert out == "<redacted>"
     assert elapsed < 2, f"{elapsed:.1f}s: overlapping hits are rescanned one char at a time"
+
+
+@pytest.mark.parametrize(
+    ("secret", "text"),
+    [
+        ("abab", "ab" * 300 + "x" + "ab" * 3),
+        ("abab", "x" + "ab" * 300),
+        ("abab", "ab" * 300 + "a"),
+        ("aabaa", "aabaabaabaa" * 40 + "z" + "aabaa"),
+        ("aabaa", "aabaaab" * 50),
+    ],
+    ids=["run-then-break", "run-to-end", "run-then-partial", "border-chain", "near-miss"],
+)
+def test_r7_overlapping_runs_are_masked_exactly_as_a_one_char_scan_would(
+    monkeypatch: pytest.MonkeyPatch, secret: str, text: str
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
+
+    assert redacted(text) == _reference(text, secret)
+
+
+def _reference(text: str, secret: str) -> str:
+    """A naive one-char-at-a-time scan: the union of every occurrence, one mask per run."""
+    covered = [False] * len(text)
+    for at in range(len(text)):
+        if text.startswith(secret, at):
+            covered[at : at + len(secret)] = [True] * len(secret)
+    out: list[str] = []
+    for i, flag in enumerate(covered):
+        if flag and (i == 0 or not covered[i - 1]):
+            out.append("<redacted>")
+        elif not flag:
+            out.append(text[i])
+    return "".join(out)
 
 
 def test_r6_long_repeated_secret_is_redacted_in_bounded_memory(

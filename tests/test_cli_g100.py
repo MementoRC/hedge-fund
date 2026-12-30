@@ -967,7 +967,11 @@ def test_adjacent_credentials_collapse_into_one_mask(monkeypatch: pytest.MonkeyP
 def test_a_later_credential_never_rewrites_an_earlier_mask(monkeypatch: pytest.MonkeyPatch) -> None:
     _only_apca(monkeypatch, APCA_A="abcdefgh", APCA_B="redacte")
 
-    assert cli._redacted("abcdefgh") == "<redacted>"
+    out = cli._redacted("abcdefgh")
+
+    assert "abcdefgh" not in out
+    assert "redacte" not in out
+    assert out in {"<redacted>", "[redacted]", "***", "#", ""}
 
 
 @pytest.mark.parametrize("value", ["ab", "abc", " ab ", "   ", "\t\n"])

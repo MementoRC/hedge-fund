@@ -76,17 +76,21 @@ class JsonG100ReportStore:
 
     def _write(self, path: Path, report: G100Report, what: str) -> None:
         masked = tuple(
-            leg if leg.reason is None else dataclasses.replace(leg, reason=redacted(leg.reason))
+            dataclasses.replace(leg, reason=redacted(leg.reason))
+            if isinstance(leg.reason, str)
+            else leg  # a non-str reason fails the decode check below
             for leg in report.orders
         )
-        encoded = jsonable(dataclasses.replace(report, orders=masked))
+        error = redacted(report.error) if isinstance(report.error, str) else report.error
+        encoded = jsonable(dataclasses.replace(report, orders=masked, error=error))
         try:
-            decode_g100_report(json.loads(json.dumps(encoded, allow_nan=False)))
+            # JSON escaping can rebuild a credential, so the serialized text is masked too.
+            body = redacted(json.dumps(encoded, indent=2, allow_nan=False))
+            decode_g100_report(json.loads(body))
         except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:
             raise ValueError(
                 f"{path.name}: G100 report would not decode: {type(exc).__name__}: {exc}"
             ) from exc
-        body = json.dumps(encoded, indent=2, allow_nan=False)
         try:
             atomic_create(path, lambda tmp: tmp.write_text(body, encoding="utf-8"))
         except FileExistsError as exc:

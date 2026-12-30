@@ -115,7 +115,8 @@ def test_r6_json_escaping_does_not_rebuild_a_credential_in_the_saved_file(
     secret = "ab\\ncd-key"  # a literal backslash-n inside the credential
     monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
     rebuilt = dataclasses.replace(
-        leg("SPY", SubmitStatus.REJECTED), reason="bad ab\ncd-key end"  # a real newline
+        leg("SPY", SubmitStatus.REJECTED),
+        reason="bad ab\ncd-key end",  # a real newline
     )
     store = JsonG100ReportStore(tmp_path)
 
@@ -131,7 +132,7 @@ def test_r6_a_non_str_failed_leg_reason_is_a_validation_value_error(tmp_path: Pa
     bad = dataclasses.replace(leg("SPY", SubmitStatus.REJECTED), reason=123)  # type: ignore[arg-type]
     store = JsonG100ReportStore(tmp_path)
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=r"G100 report would not decode"):
         store.save(report(orders=(bad,)))
 
 

@@ -107,6 +107,8 @@ def test_r6_a_saved_report_masks_a_credential_in_the_error(
 
     [path] = (tmp_path / "runs").glob("*.json")
     assert "err-secret-value" not in path.read_text(encoding="utf-8")
+    [loaded] = store.load_all()
+    assert loaded.error == "RuntimeError: rejected key <redacted>"
 
 
 def test_r6_json_escaping_does_not_rebuild_a_credential_in_the_saved_file(

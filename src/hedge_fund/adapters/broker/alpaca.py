@@ -9,6 +9,7 @@ duplicate client_order_id.
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import time
@@ -258,7 +259,13 @@ class AlpacaPaperBroker:
         read here. ``error`` is what is raised.
         """
         keys = self._headers.values()
-        if any(key in order_id for key in keys) or holds_secret(order_id, keys):
+        # the JSON writers escape an id (quotes, control chars, non-ASCII): refuse what they spell
+        written = (json.dumps(order_id)[1:-1], json.dumps(order_id, ensure_ascii=False)[1:-1])
+        if (
+            any(key in order_id for key in keys)
+            or holds_secret(order_id, keys)
+            or any(holds_secret(text, keys) for text in written)
+        ):
             raise error(f"{what}: the order id echoes a credential")
         return order_id
 

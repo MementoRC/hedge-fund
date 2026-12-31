@@ -368,6 +368,47 @@ def test_r10_a_field_name_equal_to_a_credential_is_not_a_refusal(
     assert loaded.orders[0].broker_order_id == "ord-\ud800-1"
 
 
+def test_r11_a_raw_match_of_one_credential_does_not_hide_an_escape_built_other(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_KEY_ID", "abcd-one")
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "ab\\ncd")  # a literal backslash and n
+    odd = dataclasses.replace(leg("SPY", SubmitStatus.ACCEPTED), broker_order_id="abcd-one ab\ncd")
+
+    with pytest.raises(ValueError, match="would not decode"):
+        JsonG100ReportStore(tmp_path).save(report(orders=(odd,)))
+
+    assert _nothing_written(tmp_path)
+
+
+def test_r11_json_delimiters_alone_never_count_as_a_credential(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", '"submitted"')
+    store = JsonG100ReportStore(tmp_path)
+
+    store.save(report(status=G100Status.SUBMITTED))
+
+    [loaded] = store.load_all()
+    assert loaded.status is G100Status.SUBMITTED
+
+
+def test_r11_a_dynamic_key_whose_escape_spells_a_credential_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "ab\\ncd")  # a literal backslash and n
+    full = _full()
+    assert isinstance(full.tracking, G100Tracking)
+    odd = dataclasses.replace(
+        full, tracking=dataclasses.replace(full.tracking, slippage={"ab\ncd": 0.1})
+    )
+
+    with pytest.raises(ValueError, match="would not decode"):
+        JsonG100ReportStore(tmp_path).save(odd)
+
+    assert _nothing_written(tmp_path)
+
+
 class _Opaque:
     def __repr__(self) -> str:
         return "OPAQUE-REPR-CONTENT"

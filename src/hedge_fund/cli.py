@@ -960,7 +960,7 @@ def _g100_summary(report: G100Report, runs: Path) -> str:
         lines.append(plan_summary(report.planned_orders, report.pre_trade_equity or 0.0).rstrip())
     lines += [_g100_leg_line(leg) for leg in report.orders]
     lines += [
-        f"  veto {violation.check}: {_safe_line(violation.detail)}"
+        f"  veto {_safe_line(violation.check)}: {_safe_line(violation.detail)}"
         for violation in report.violations
     ]
     lines += [f"tracking: {_tracking_text(report.tracking)}", f"reports: {runs}"]

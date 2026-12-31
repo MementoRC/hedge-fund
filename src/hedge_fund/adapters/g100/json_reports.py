@@ -38,7 +38,7 @@ from hedge_fund.domain.g100 import (
 )
 from hedge_fund.domain.orders import Holding, Order, OrderAction, OrderPlan
 from hedge_fund.domain.risk import Violation
-from hedge_fund.redaction import holds_credential, json_safe
+from hedge_fund.redaction import builds_credential, holds_credential, json_safe
 
 G100_RUNS_DIR = "runs"
 UNRESOLVED = "unresolved"
@@ -180,12 +180,33 @@ def _escape_surrogates(text: str) -> str:
     return _LONE_SURROGATE.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
 
 
+_SCHEMA_KEYS = frozenset(
+    field.name
+    for cls in (
+        G100Report,
+        G100Leg,
+        OrderRequest,
+        Order,
+        OrderPlan,
+        G100Tracking,
+        TrackingExcluded,
+        Violation,
+    )
+    for field in dataclasses.fields(cls)
+)
+
+
 def _string_values(node: Any) -> Iterator[str]:
-    """Every string VALUE under ``node``; object keys are field names, never checked."""
+    """Every string VALUE and every dynamic key (a ticker, an order id) under ``node``.
+
+    A fixed schema field name is never checked.
+    """
     if isinstance(node, str):
         yield node
     elif isinstance(node, Mapping):
-        for item in node.values():
+        for key, item in node.items():
+            if key not in _SCHEMA_KEYS:
+                yield from _string_values(key)
             yield from _string_values(item)
     elif isinstance(node, list | tuple):
         for item in node:
@@ -193,12 +214,13 @@ def _string_values(node: Any) -> Iterator[str]:
 
 
 def _written(value: str) -> str:
-    return _escape_surrogates(json.dumps(value, ensure_ascii=False))
+    """``value`` as the file holds it, without the JSON string's own quotes."""
+    return _escape_surrogates(json.dumps(value, ensure_ascii=False)[1:-1])
 
 
 def _escape_builds_credential(value: str) -> bool:
     """Whether the written form of ``value`` holds a credential that ``value`` itself does not."""
-    return holds_credential(_written(value)) and not holds_credential(value)
+    return builds_credential(value, _written(value))
 
 
 def _spells_credential(value: str) -> bool:

@@ -873,6 +873,21 @@ def test_r10_a_veto_text_echoing_a_credential_never_prints_it(
     assert secret not in result.stderr
 
 
+def test_r11_the_save_error_summary_never_prints_a_credential_in_a_veto_check(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "g100-secret-r11"  # noqa: S105  # nosec B105 (fake test key)
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
+    vetoed = g100_report(violations=(Violation(f"ticker:{secret}", 0.3, 0.2, "too big"),))
+    monkeypatch.setattr(cli, "run_g100_cycle", lambda deps, options: vetoed)
+
+    result = _at(world)
+
+    assert "veto ticker:" in result.stdout
+    assert secret not in result.stdout
+    assert secret not in result.stderr
+
+
 def test_build_g100_deps_wires_the_real_adapters(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

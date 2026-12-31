@@ -229,6 +229,19 @@ def holds_credential(text: str, names: Iterable[str] | None = None) -> bool:
     return _holds_any(text, _secret_variants(names))
 
 
+def builds_credential(raw: str, written: str, names: Iterable[str] | None = None) -> bool:
+    """Whether ``written`` holds a set credential, raw or escaped, that ``raw`` does not.
+
+    Decided per credential: one that ``raw`` holds never hides another that only ``written`` does.
+    """
+    chosen = g100_credential_names() if names is None else names
+    values = [value for value in (os.environ.get(name) for name in chosen) if value is not None]
+    return any(
+        _holds_any(written, group) and not _holds_any(raw, group)
+        for group in (_variants_of([value]) for value in values)
+    )
+
+
 def describe_cause(exc: BaseException | None) -> str:
     """``Type: str(exc)`` as an exact ``str``; a hostile ``__str__`` yields ``<unprintable>``."""
     try:

@@ -464,6 +464,27 @@ def test_the_snapshot_is_saved_before_the_floor_refusals(
     assert (snapshot.as_of, snapshot.equity) == (MARCH_31, equity)
 
 
+@pytest.mark.parametrize(
+    ("secret", "ticker"),
+    [
+        pytest.param(SECRET, f"X-{SECRET}", id="raw"),
+        pytest.param("ab\\ncd", "ab\ncd", id="escape-built"),
+    ],
+)
+def test_r11_a_position_symbol_echoing_a_credential_is_refused_before_any_write(
+    world: G100World, secret: str, ticker: str
+) -> None:
+    world.keys = G100Keys(key_id=KEY_ID, secret_key=secret, stock_key_id=STOCK_KEY_ID)
+    world.alpaca.positions = {ticker: 3}
+
+    with pytest.raises(G100RefusedError) as refused:
+        world.run()
+
+    assert secret not in str(refused.value)
+    assert not (world.root / "account").exists()
+    assert world.alpaca.posted == []
+
+
 # --- steps 11-13 --------------------------------------------------------------------------
 
 

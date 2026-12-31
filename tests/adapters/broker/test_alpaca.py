@@ -613,6 +613,22 @@ def test_r10_a_status_lookup_id_echoing_a_credential_is_order_data_not_a_broker_
     assert SECRET not in str(caught.value)
 
 
+def test_r11_a_status_id_the_json_writer_would_escape_into_a_credential_is_refused() -> None:
+    secret = "ab\\ncd"  # noqa: S105  # nosec B105 (fake key: a literal backslash and n)
+    get = FakeGet(FakeResponse(200, _order(id="ord-ab\ncd-3")))
+    broker = AlpacaPaperBroker(
+        KEY_ID,
+        secret,
+        get=get,
+        post=FakePost(),
+        clock=FakeTime().clock,
+        sleep=FakeTime().sleep,
+    )
+
+    with pytest.raises(OrderDataError, match="echoes a credential"):
+        broker.order_status(SCID)
+
+
 def test_403_is_rejected_with_the_broker_message() -> None:
     post = FakePost(FakeResponse(403, {"code": 40310000, "message": "insufficient buying power"}))
     assert _broker(post=post).submit(REQUEST) == _result(

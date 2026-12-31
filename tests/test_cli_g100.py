@@ -24,7 +24,7 @@ from hedge_fund.adapters.data.yfinance_etf import YFinanceEtfBars
 from hedge_fund.adapters.g100 import JsonG100ReportStore
 from hedge_fund.adapters.ledger import JsonFillStore
 from hedge_fund.domain.execution import SubmitStatus
-from hedge_fund.domain.g100 import G100Leg, G100Report, G100Status
+from hedge_fund.domain.g100 import G100Leg, G100Report, G100Status, TrackingExcluded
 from hedge_fund.domain.orders import OrderAction
 from hedge_fund.ports.data import DataProviderError
 from hedge_fund.ports.g100_reports import G100ReportStore
@@ -821,6 +821,21 @@ def test_the_real_key_refusals_never_print_the_key_values(
     for value in keys.values():
         assert value not in result.stdout
         assert value not in result.stderr
+
+
+def test_r9_the_tracking_reason_never_prints_a_credential(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "g100-secret-c41d08"  # noqa: S105  # nosec B105 (fake test key)
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
+    excluded = TrackingExcluded(f"tracking unavailable: 401 for {secret}", None, None)
+    monkeypatch.setattr(cli, "run_g100_cycle", lambda deps, options: g100_report(tracking=excluded))
+
+    result = _at(world)
+
+    assert "tracking: excluded" in result.stdout
+    assert secret not in result.stdout
+    assert secret not in result.stderr
 
 
 def test_build_g100_deps_wires_the_real_adapters(

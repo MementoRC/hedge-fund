@@ -9,7 +9,18 @@ from typing import Any
 
 import pytest
 
-from hedge_fund.redaction import _secret_variants, json_safe, redacted
+from hedge_fund.redaction import _secret_variants, json_safe, redacted, safe_line
+
+
+def test_r9_safe_line_masks_a_credential_the_escaping_rebuilds_with_one_shot_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "foo\\nbar")  # backslash, n: 8 chars
+
+    line = safe_line("x foo\nbar y", (name for name in ["G100_APCA_API_SECRET_KEY"]))
+
+    assert "foo\\nbar" not in line
+    assert line == "x <redacted> y"
 
 
 def test_r6_mask_does_not_rebuild_another_configured_value(

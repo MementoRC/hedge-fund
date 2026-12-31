@@ -272,6 +272,53 @@ def test_r8_a_lone_surrogate_in_an_operational_field_does_not_lose_the_report(
     assert not (tmp_path / "runs").exists() or not list((tmp_path / "runs").iterdir())
 
 
+def _nothing_written(root: Path) -> bool:
+    return not (root / "runs").exists() or not list((root / "runs").iterdir())
+
+
+def test_r9_an_id_whose_escaping_rebuilds_a_credential_is_refused_before_anything_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Rule pinned: save refuses (the module's ValueError, nothing written) rather than
+    # let the surrogate escape recreate a configured value on disk.
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "ord-\\ud800")  # a literal backslash
+    odd = dataclasses.replace(leg("SPY", SubmitStatus.ACCEPTED), broker_order_id="ord-\ud800")
+
+    with pytest.raises(ValueError, match="would not decode") as caught:
+        JsonG100ReportStore(tmp_path).save(report(orders=(odd,)))
+
+    assert type(caught.value) is ValueError
+    assert _nothing_written(tmp_path)
+
+
+def test_r9_adjacent_lone_surrogates_are_refused_not_silently_combined(
+    tmp_path: Path,
+) -> None:
+    # Rule pinned: an id that would not read back exactly (two lone surrogates the JSON
+    # decoder fuses into one astral char) is refused with the module's ValueError, nothing written.
+    pair = "\ud83d\ude00"
+    odd = dataclasses.replace(leg("SPY", SubmitStatus.ACCEPTED), broker_order_id=f"ord-{pair}")
+    store = JsonG100ReportStore(tmp_path)
+
+    with pytest.raises(ValueError, match="would not decode") as caught:
+        store.save(report(orders=(odd,)))
+
+    assert type(caught.value) is ValueError
+    assert _nothing_written(tmp_path)
+
+
+def test_r9_a_lone_surrogate_id_is_saved_and_reads_back_exactly(tmp_path: Path) -> None:
+    odd = dataclasses.replace(leg("SPY", SubmitStatus.ACCEPTED), broker_order_id="ord-\ud800-1")
+    store = JsonG100ReportStore(tmp_path)
+
+    store.save(report(orders=(odd,)))
+
+    [path] = (tmp_path / "runs").glob("*.json")
+    path.read_bytes().decode("utf-8")  # the file is valid UTF-8
+    [loaded] = store.load_all()
+    assert loaded.orders[0].broker_order_id == "ord-\ud800-1"
+
+
 class _Opaque:
     def __repr__(self) -> str:
         return "OPAQUE-REPR-CONTENT"

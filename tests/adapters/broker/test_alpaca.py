@@ -529,6 +529,48 @@ def test_r8_a_duplicate_order_id_echoing_a_credential_is_refused() -> None:
     assert SECRET not in str(caught.value)
 
 
+def test_r9_a_stock_broker_accepts_an_id_holding_an_unrelated_g100_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "g100-unrelated-77")
+    post = FakePost(FakeResponse(200, {"id": "ord-g100-unrelated-77-1"}))
+
+    result = _broker(post=post).submit(REQUEST)
+
+    assert result == _result(SubmitStatus.ACCEPTED, broker_order_id="ord-g100-unrelated-77-1")
+
+
+@pytest.mark.parametrize("dead", ["canceled", "expired", "rejected"])
+def test_r9_a_dead_duplicate_with_nothing_filled_is_rejected_whatever_its_id(dead: str) -> None:
+    get = FakeGet(FakeResponse(200, _existing(id=f"ord-{SECRET}-1", status=dead, filled_qty="0")))
+    post = FakePost(FakeResponse(422, NOT_UNIQUE))
+
+    result = _broker(get, post).submit(REQUEST)
+
+    assert result == _result(SubmitStatus.REJECTED, reason=f"existing order {dead}")
+
+
+def test_r9_a_status_lookup_whose_id_echoes_a_credential_is_refused() -> None:
+    get = FakeGet(FakeResponse(200, _order(id=f"ord-{SECRET}-1")))
+
+    with pytest.raises(BrokerError) as caught:
+        _broker(get).order_status(SCID)
+
+    assert SECRET not in str(caught.value)
+
+
+def test_r9_a_status_lookup_whose_id_echoes_a_g100_credential_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "env-credential-77")
+    get = FakeGet(FakeResponse(200, _order(id="ord-env-credential-77-1")))
+
+    with pytest.raises(BrokerError) as caught:
+        _broker(get).order_status(SCID)
+
+    assert "env-credential-77" not in str(caught.value)
+
+
 def test_403_is_rejected_with_the_broker_message() -> None:
     post = FakePost(FakeResponse(403, {"code": 40310000, "message": "insufficient buying power"}))
     assert _broker(post=post).submit(REQUEST) == _result(

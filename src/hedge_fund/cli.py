@@ -146,7 +146,6 @@ from hedge_fund.ports.etf_prices import EtfBarsProvider
 from hedge_fund.ports.fundamentals import FundamentalsProviderError
 from hedge_fund.ports.lock import CycleLockedError
 from hedge_fund.redaction import describe_cause as _describe_cause
-from hedge_fund.redaction import redacted as _redacted
 from hedge_fund.redaction import safe_line as _safe_line
 from hedge_fund.services.attribute import AttributeDeps, AttributionSaveError, run_attribute
 from hedge_fund.services.backtest import BacktestDeps, BacktestError, run_backtest
@@ -931,11 +930,12 @@ def g100_cycle(
         typer.echo(f"error: the G100 report was not saved: {cause}", err=True)
         raise typer.Exit(1) from exc
     except G100RefusedError as exc:
-        _fail(f"{_safe_line(str(exc))} [{exc.status.value}]; the report is under {runs}", exc)
+        _fail(_safe_line(f"{exc} [{exc.status.value}]; the report is under {runs}"), exc)
     except KeyboardInterrupt as exc:
         _fail(f"interrupted; the partial report is under {runs}", exc)
     except Exception as exc:
-        _fail(_redacted(f"{type(exc).__name__}: {exc}; the partial report is under {runs}"), exc)
+        # the whole line, with its ANSI codes escaped first: Click strips them again on output
+        _fail(_safe_line(f"{type(exc).__name__}: {exc}; the partial report is under {runs}"), exc)
     typer.echo(_g100_summary(report, runs))
     failed = _g100_failed_legs(report)
     if report.status is G100Status.SUBMITTED and failed:
@@ -960,7 +960,7 @@ def _g100_summary(report: G100Report, runs: Path) -> str:
         lines.append(plan_summary(report.planned_orders, report.pre_trade_equity or 0.0).rstrip())
     lines += [_g100_leg_line(leg) for leg in report.orders]
     lines += [
-        f"  veto {_safe_line(violation.check)}: {_safe_line(violation.detail)}"
+        _safe_line(f"  veto {violation.check}: {violation.detail}")
         for violation in report.violations
     ]
     lines += [f"tracking: {_tracking_text(report.tracking)}", f"reports: {runs}"]
@@ -969,8 +969,8 @@ def _g100_summary(report: G100Report, runs: Path) -> str:
 
 def _g100_leg_line(leg: G100Leg) -> str:
     status = "not sent" if leg.status is None else leg.status.value
-    reason = f": {_safe_line(leg.reason)}" if leg.status in _FAILED_LEGS and leg.reason else ""
-    return f"  {leg.request.client_order_id}: {status}{reason}"
+    reason = f": {leg.reason}" if leg.status in _FAILED_LEGS and leg.reason else ""
+    return _safe_line(f"  {leg.request.client_order_id}: {status}{reason}")
 
 
 def _tracking_text(tracking: G100Tracking | TrackingExcluded | None) -> str:

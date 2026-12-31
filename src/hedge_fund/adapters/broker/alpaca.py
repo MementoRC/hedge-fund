@@ -9,7 +9,6 @@ duplicate client_order_id.
 
 from __future__ import annotations
 
-import json
 import math
 import os
 import time
@@ -24,7 +23,7 @@ from hedge_fund.domain.execution import Account, OrderRequest, SubmitResult, Sub
 from hedge_fund.domain.ledger import OrderState, OrderStatus
 from hedge_fund.domain.orders import Holding, OrderAction
 from hedge_fund.ports.broker import BrokerError, OrderDataError
-from hedge_fund.redaction import holds_secret
+from hedge_fund.redaction import describe_cause, holds_secret, mask_secrets, written_form
 
 BASE_URL = "https://paper-api.alpaca.markets"
 KEY_ID_ENV = "APCA_API_KEY_ID"
@@ -147,9 +146,15 @@ class AlpacaPaperBroker:
             raise BrokerError(f"GET {POSITIONS_PATH}: body is not an array")
         shares: dict[str, int] = {}
         for entry in body:
-            ticker, signed = _position(entry)
+            try:
+                ticker, signed = _position(entry)
+            except BrokerError as exc:
+                safe = self._scrub(str(exc))  # the symbol is quoted before it is checked
+                if safe == str(exc):
+                    raise
+                raise BrokerError(safe) from None
             if ticker in shares:
-                raise BrokerError(f"GET {POSITIONS_PATH}: duplicate symbol {ticker!r}")
+                raise BrokerError(self._scrub(f"GET {POSITIONS_PATH}: duplicate symbol {ticker!r}"))
             shares[ticker] = signed
         return tuple(
             Holding(ticker=ticker, shares=signed)
@@ -258,16 +263,33 @@ class AlpacaPaperBroker:
         broker is built with the G100 keys, a stock broker with the stock ones. No env var is
         read here. ``error`` is what is raised.
         """
-        keys = self._headers.values()
-        # the JSON writers escape an id (quotes, control chars, non-ASCII): refuse what they spell
-        written = (json.dumps(order_id)[1:-1], json.dumps(order_id, ensure_ascii=False)[1:-1])
-        if (
-            any(key in order_id for key in keys)
-            or holds_secret(order_id, keys)
-            or any(holds_secret(text, keys) for text in written)
-        ):
+        if self._holds_key(order_id):
             raise error(f"{what}: the order id echoes a credential")
         return order_id
+
+    def _holds_key(self, text: str) -> bool:
+        """Whether ``text`` holds a key this broker sends, raw, escaped, or as the report writes it."""
+        keys = self._headers.values()
+        return (
+            any(key in text for key in keys)
+            or holds_secret(text, keys)
+            or holds_secret(written_form(text), keys)
+        )
+
+    def _scrub(self, message: str) -> str:
+        """``message`` with this broker's own keys masked (no env is read)."""
+        return mask_secrets(message, self._headers.values())
+
+    def _safe_cause(self, cause: BaseException | None) -> BaseException | None:
+        """``cause`` unless it, or anything it chains to, quotes a key."""
+        seen: set[int] = set()
+        link = cause
+        while link is not None and id(link) not in seen:  # a chain may loop back on itself
+            seen.add(id(link))
+            if self._holds_key(describe_cause(link)):
+                return None
+            link = link.__cause__ or link.__context__
+        return cause
 
     def _get_json(self, path: str) -> Any:
         """Parsed body of a GET that must answer 200."""
@@ -307,13 +329,15 @@ class AlpacaPaperBroker:
                 failure, cause = f"{type(exc).__name__}: {exc}", exc
                 continue
             except requests.RequestException as exc:
-                raise BrokerError(f"{what}: {exc}") from exc
+                raise BrokerError(self._scrub(f"{what}: {exc}")) from self._safe_cause(exc)
             status = response.status_code
             if status == 429 or status >= 500:
                 failure, cause = f"HTTP {status}", None
                 continue
             return response
-        raise BrokerError(f"{what}: {failure}; gave up after {MAX_RETRIES} retries") from cause
+        raise BrokerError(
+            self._scrub(f"{what}: {failure}; gave up after {MAX_RETRIES} retries")
+        ) from self._safe_cause(cause)
 
     def _throttle(self) -> None:
         if self._last_request is not None:

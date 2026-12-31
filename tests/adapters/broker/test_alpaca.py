@@ -629,6 +629,68 @@ def test_r11_a_status_id_the_json_writer_would_escape_into_a_credential_is_refus
         broker.order_status(SCID)
 
 
+def test_r12_an_id_the_report_spells_with_non_ascii_and_an_escaped_surrogate_is_refused() -> None:
+    secret = "\u00e9\\ud800x"  # noqa: S105  # nosec B105 (fake key: a literal backslash-u)
+    post = FakePost(FakeResponse(200, {"id": "ord-\u00e9\ud800x-1"}))
+    broker = AlpacaPaperBroker(
+        KEY_ID,
+        secret,
+        get=FakeGet(),
+        post=post,
+        clock=FakeTime().clock,
+        sleep=FakeTime().sleep,
+    )
+
+    with pytest.raises(BrokerError, match="echoes a credential"):
+        broker.submit(REQUEST)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"qty": "abc"}, {"side": "sideways"}, {"asset_class": "crypto"}],
+    ids=["qty", "side", "asset-class"],
+)
+def test_r12_a_malformed_position_error_never_quotes_a_credential_symbol(
+    overrides: dict[str, str],
+) -> None:
+    entry = _position(symbol=f"X-{SECRET}", **overrides)
+
+    with pytest.raises(BrokerError) as caught:
+        _holdings([entry])
+
+    assert SECRET not in str(caught.value)
+    assert caught.value.__cause__ is None
+
+
+def test_r12_a_duplicate_symbol_error_never_quotes_a_credential() -> None:
+    entry = _position(symbol=f"X-{SECRET}")
+
+    with pytest.raises(BrokerError, match="duplicate symbol") as caught:
+        _holdings([entry, entry])
+
+    assert SECRET not in str(caught.value)
+
+
+def test_r12_a_transport_error_quoting_a_header_value_is_masked_and_not_chained() -> None:
+    leaky = requests.exceptions.InvalidHeader(f"bad value {SECRET}")
+
+    with pytest.raises(BrokerError, match="GET /v2/account") as caught:
+        _broker(FakeGet(leaky)).account()
+
+    assert SECRET not in str(caught.value)
+    assert caught.value.__cause__ is None
+
+
+def test_r12_a_retried_transport_error_quoting_a_header_value_is_masked_and_not_chained() -> None:
+    leaky = requests.ConnectionError(f"refused for {KEY_ID}")
+
+    with pytest.raises(BrokerError, match="gave up after 3 retries") as caught:
+        _broker(FakeGet(*[leaky] * 4)).account()
+
+    assert KEY_ID not in str(caught.value)
+    assert caught.value.__cause__ is None
+
+
 def test_403_is_rejected_with_the_broker_message() -> None:
     post = FakePost(FakeResponse(403, {"code": 40310000, "message": "insufficient buying power"}))
     assert _broker(post=post).submit(REQUEST) == _result(

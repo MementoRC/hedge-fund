@@ -29,7 +29,7 @@ from hedge_fund.domain.orders import OrderAction
 from hedge_fund.domain.risk import Violation
 from hedge_fund.ports.data import DataProviderError
 from hedge_fund.ports.g100_reports import G100ReportStore
-from hedge_fund.redaction import one_line
+from hedge_fund.redaction import one_line, redacted
 from hedge_fund.services.g100_cycle import G100Keys, G100RefusedError
 from tests.cycle_world import Clock
 from tests.g100_factories import leg as g100_leg
@@ -888,6 +888,56 @@ def test_r11_the_save_error_summary_never_prints_a_credential_in_a_veto_check(
     assert secret not in result.stderr
 
 
+def test_r12_an_error_whose_ansi_codes_hide_a_credential_never_prints_it(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "g100-secret-r12"  # noqa: S105  # nosec B105 (fake test key)
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
+
+    def crash(deps: object, options: object) -> G100Report:
+        raise RuntimeError("bad position g100-\x1b[0msecret-r12")
+
+    monkeypatch.setattr(cli, "run_g100_cycle", crash)
+
+    result = _at(world)
+
+    assert result.exit_code == 1
+    assert "RuntimeError: bad position" in result.stderr
+    assert secret not in result.stdout
+    assert secret not in result.stderr
+
+
+def test_r12_a_veto_whose_fields_join_into_a_credential_never_prints_it(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "g100: secret-r12"  # noqa: S105  # nosec B105 (fake test key)
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
+    vetoed = g100_report(violations=(Violation("g100", 0.3, 0.2, "secret-r12"),))
+    monkeypatch.setattr(cli, "run_g100_cycle", lambda deps, options: vetoed)
+
+    result = _at(world)
+
+    assert "veto" in result.stdout
+    assert secret not in result.stdout
+    assert secret not in result.stderr
+
+
+def test_r12_a_client_order_id_holding_a_credential_is_masked_on_display(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "g100-secret-r12"  # noqa: S105  # nosec B105 (fake test key)
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
+    sent = g100_report(orders=(g100_leg(secret, SubmitStatus.ACCEPTED),))
+    monkeypatch.setattr(cli, "run_g100_cycle", lambda deps, options: sent)
+
+    result = _at(world)
+
+    assert "ACCEPTED".lower() in result.stdout.lower()
+    assert secret not in result.stdout
+    assert sent.orders[0].request.client_order_id.endswith("buy-10")  # storage is unchanged
+    assert secret in sent.orders[0].request.client_order_id
+
+
 def test_build_g100_deps_wires_the_real_adapters(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1018,7 +1068,7 @@ def test_crossing_variants_leave_no_fragment_and_the_result_is_stable(
         _only_apca(monkeypatch)
         for i, value in enumerate(order):
             monkeypatch.setenv(f"G100_APCA_V{i}", value)
-        outputs.append(cli._redacted("xx abcdefghijkl yy"))
+        outputs.append(redacted("xx abcdefghijkl yy"))
 
     assert outputs == ["xx <redacted> yy"] * 2
     for secret in (first, second):
@@ -1028,13 +1078,13 @@ def test_crossing_variants_leave_no_fragment_and_the_result_is_stable(
 def test_adjacent_credentials_collapse_into_one_mask(monkeypatch: pytest.MonkeyPatch) -> None:
     _only_apca(monkeypatch, G100_APCA_A="abcdefgh", G100_APCA_B="wxyz1234")
 
-    assert cli._redacted("k abcdefghwxyz1234 k") == "k <redacted> k"
+    assert redacted("k abcdefghwxyz1234 k") == "k <redacted> k"
 
 
 def test_a_later_credential_never_rewrites_an_earlier_mask(monkeypatch: pytest.MonkeyPatch) -> None:
     _only_apca(monkeypatch, G100_APCA_A="abcdefgh", G100_APCA_B="redacte")
 
-    out = cli._redacted("abcdefgh")
+    out = redacted("abcdefgh")
 
     assert "abcdefgh" not in out
     assert "redacte" not in out
@@ -1046,7 +1096,7 @@ def test_a_short_or_blank_env_value_is_ignored(monkeypatch: pytest.MonkeyPatch, 
     _only_apca(monkeypatch, G100_APCA_A=value)
     text = "a table of abacus, ab abc  x\ty   z\t\nw"
 
-    assert cli._redacted(text) == text
+    assert redacted(text) == text
 
 
 def test_a_padded_credential_is_masked_without_its_padding(
@@ -1054,8 +1104,8 @@ def test_a_padded_credential_is_masked_without_its_padding(
 ) -> None:
     _only_apca(monkeypatch, G100_APCA_A=" tok3nvalue \n")
 
-    assert cli._redacted("echo tok3nvalue ok") == "echo <redacted> ok"
-    assert cli._redacted("echo  tok3nvalue\n ok") == "echo  <redacted>\n ok"
+    assert redacted("echo tok3nvalue ok") == "echo <redacted> ok"
+    assert redacted("echo  tok3nvalue\n ok") == "echo  <redacted>\n ok"
 
 
 def test_a_str_subclass_cause_text_cannot_exit_the_process(

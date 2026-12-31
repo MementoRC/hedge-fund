@@ -28,6 +28,7 @@ _BODY_BUILDERS: tuple[Callable[[str], str], ...] = (
     lambda s: repr(s.encode("utf-8", "surrogateescape"))[2:-1],
 )
 _MASKS = (MASK, "[redacted]", "***", "#")
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
 def _quote_forms(body: str) -> set[str]:
@@ -224,9 +225,26 @@ def safe_line(text: str, names: Iterable[str] | None = None) -> str:
     return redacted(one_line(redacted(text, names)), names)
 
 
-def holds_credential(text: str, names: Iterable[str] | None = None) -> bool:
-    """Whether ``text`` holds a set credential, raw or escaped."""
-    return _holds_any(text, _secret_variants(names))
+def written_form(text: str) -> str:
+    """``text`` as the JSON report files hold it, without the string's own quotes.
+
+    Non-ASCII stays raw (``ensure_ascii=False``) and a lone surrogate is spelled ``\\udXXX``: the
+    one encoding both the pre-save checks and the report writer use.
+    """
+    return _LONE_SURROGATE.sub(
+        lambda m: f"\\u{ord(m.group()):04x}", json.dumps(text, ensure_ascii=False)[1:-1]
+    )
+
+
+def spells_credential(text: str, extra: Iterable[str] = ()) -> bool:
+    """Whether ``text``, raw or as the report writes it, holds a ``G100_APCA_*`` value or an ``extra``."""
+    variants = sorted({*_secret_variants(), *_variants_of(extra)})
+    return _holds_any(text, variants) or _holds_any(written_form(text), variants)
+
+
+def mask_secrets(text: str, secrets: Iterable[str]) -> str:
+    """``text`` with the explicit ``secrets``, raw or escaped, masked. No env is read."""
+    return _redact(str.__str__(text), _variants_of(secrets))
 
 
 def builds_credential(raw: str, written: str, names: Iterable[str] | None = None) -> bool:

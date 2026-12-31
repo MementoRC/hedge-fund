@@ -485,6 +485,31 @@ def test_r11_a_position_symbol_echoing_a_credential_is_refused_before_any_write(
     assert world.alpaca.posted == []
 
 
+def test_r12_a_symbol_holding_any_g100_env_value_is_refused_before_any_write(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_EXTRA_TOKEN", "extra-token-r12")
+    world.alpaca.positions = {"X-extra-token-r12": 3}
+
+    with pytest.raises(G100RefusedError, match="configured credential") as refused:
+        world.run()
+
+    assert "extra-token-r12" not in str(refused.value)
+    assert not (world.root / "account").exists()
+
+
+def test_r12_a_symbol_the_report_spells_with_raw_non_ascii_and_an_escaped_surrogate_is_refused(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_EXTRA_TOKEN", "\u00e9\\ud800x")  # literal backslash-u
+    world.alpaca.positions = {"\u00e9\ud800x": 3}
+
+    with pytest.raises(G100RefusedError, match="configured credential"):
+        world.run()
+
+    assert not (world.root / "account").exists()
+
+
 # --- steps 11-13 --------------------------------------------------------------------------
 
 

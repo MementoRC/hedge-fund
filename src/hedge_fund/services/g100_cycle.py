@@ -19,7 +19,6 @@ discarded (best effort; a stale one is ignored on load because the final report 
 
 from __future__ import annotations
 
-import json
 import math
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
@@ -84,7 +83,7 @@ from hedge_fund.ports.etf_prices import EtfBarsProvider
 from hedge_fund.ports.g100_reports import G100ReportStore
 from hedge_fund.ports.ledger import FillStore
 from hedge_fund.ports.lock import CycleLock
-from hedge_fund.redaction import holds_secret
+from hedge_fund.redaction import spells_credential
 from hedge_fund.services.execution import execute_plan
 
 FETCH_DAYS = 10  # calendar days of closes fetched, ending at the closed month's last day
@@ -536,13 +535,11 @@ def _read_account(deps: G100Deps, run: _Run, broker: Broker, as_of: date) -> flo
 
 
 def _refuse_credential_symbols(holdings: Sequence[Holding], keys: G100Keys) -> None:
-    """Refuse, before the snapshot or anything else is written, a broker symbol that holds the
-    G100 key id or secret, raw or as the JSON files would write it (never quoted back)."""
+    """Refuse, before the snapshot or anything else is written, a broker symbol that holds a
+    G100 key or any ``G100_APCA_*`` value, raw or as the report writes it (never quoted back)."""
     secrets = [key for key in (keys.key_id, keys.secret_key) if key is not None]
     for holding in holdings:
-        ticker = holding.ticker
-        written = (json.dumps(ticker)[1:-1], json.dumps(ticker, ensure_ascii=False)[1:-1])
-        if holds_secret(ticker, secrets) or any(holds_secret(text, secrets) for text in written):
+        if spells_credential(holding.ticker, secrets):
             raise G100RefusedError("a position symbol holds a configured credential")
 
 

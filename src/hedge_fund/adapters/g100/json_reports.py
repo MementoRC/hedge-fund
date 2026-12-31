@@ -38,7 +38,7 @@ from hedge_fund.domain.g100 import (
 )
 from hedge_fund.domain.orders import Holding, Order, OrderAction, OrderPlan
 from hedge_fund.domain.risk import Violation
-from hedge_fund.redaction import builds_credential, holds_credential, json_safe
+from hedge_fund.redaction import builds_credential, json_safe, spells_credential, written_form
 
 G100_RUNS_DIR = "runs"
 UNRESOLVED = "unresolved"
@@ -98,7 +98,7 @@ class JsonG100ReportStore:
             # build one, and a broker-supplied symbol or a veto text must not hold one at all
             if any(_escape_builds_credential(text) for text in _string_values(encoded)):
                 raise ValueError("the JSON escapes would spell a configured credential")
-            if any(_spells_credential(text) for text in _broker_text(report)):
+            if any(spells_credential(text) for text in _broker_text(report)):
                 raise ValueError("a symbol or veto text holds a configured credential")
             loaded = json.loads(body)
             if _escape_surrogates(json.dumps(loaded, indent=2, ensure_ascii=False)) != body:
@@ -213,19 +213,9 @@ def _string_values(node: Any) -> Iterator[str]:
             yield from _string_values(item)
 
 
-def _written(value: str) -> str:
-    """``value`` as the file holds it, without the JSON string's own quotes."""
-    return _escape_surrogates(json.dumps(value, ensure_ascii=False)[1:-1])
-
-
 def _escape_builds_credential(value: str) -> bool:
     """Whether the written form of ``value`` holds a credential that ``value`` itself does not."""
-    return builds_credential(value, _written(value))
-
-
-def _spells_credential(value: str) -> bool:
-    """Whether ``value`` holds a credential as it is, or as it is written to the file."""
-    return holds_credential(value) or holds_credential(_written(value))
+    return builds_credential(value, written_form(value))
 
 
 def _broker_text(report: G100Report) -> Iterator[str]:

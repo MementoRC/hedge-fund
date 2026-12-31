@@ -548,7 +548,7 @@ def test_r9_a_dead_duplicate_with_nothing_filled_is_rejected_whatever_its_id(dea
 def test_r9_a_status_lookup_whose_id_echoes_a_credential_is_refused() -> None:
     get = FakeGet(FakeResponse(200, _order(id=f"ord-{SECRET}-1")))
 
-    with pytest.raises(BrokerError) as caught:
+    with pytest.raises(BrokerError, match="echoes a credential") as caught:
         _broker(get).order_status(SCID)
 
     assert SECRET not in str(caught.value)

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 from collections.abc import Mapping
 from datetime import UTC, date
 from pathlib import Path
@@ -37,11 +38,12 @@ from hedge_fund.domain.g100 import (
 )
 from hedge_fund.domain.orders import Holding, Order, OrderAction, OrderPlan
 from hedge_fund.domain.risk import Violation
-from hedge_fund.redaction import redacted
+from hedge_fund.redaction import json_safe
 
 G100_RUNS_DIR = "runs"
 UNRESOLVED = "unresolved"
 INTENT_SUFFIX = ".intent.json"
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
 class JsonG100ReportStore:
@@ -75,18 +77,27 @@ class JsonG100ReportStore:
         return self._dir / f"{day}_{stamp}{suffix}"
 
     def _write(self, path: Path, report: G100Report, what: str) -> None:
-        masked = tuple(
-            leg if leg.reason is None else dataclasses.replace(leg, reason=redacted(leg.reason))
-            for leg in report.orders
-        )
-        encoded = jsonable(dataclasses.replace(report, orders=masked))
         try:
-            decode_g100_report(json.loads(json.dumps(encoded, allow_nan=False)))
+            # Only the diagnostic text can hold a credential: every other field is written as is.
+            masked = tuple(
+                dataclasses.replace(leg, reason=_diagnostic(leg.reason)) for leg in report.orders
+            )
+            tracking = report.tracking
+            if isinstance(tracking, TrackingExcluded):
+                tracking = dataclasses.replace(tracking, reason=json_safe(_str(tracking.reason)))
+            encoded = jsonable(
+                dataclasses.replace(
+                    report, orders=masked, error=_diagnostic(report.error), tracking=tracking
+                )
+            )
+            body = json.dumps(encoded, indent=2, allow_nan=False, ensure_ascii=False)
+            # a lone surrogate (an operational field) would not encode as UTF-8: JSON-escape it
+            body = _LONE_SURROGATE.sub(lambda m: f"\\u{ord(m.group()):04x}", body)
+            decode_g100_report(json.loads(body))
         except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:
             raise ValueError(
                 f"{path.name}: G100 report would not decode: {type(exc).__name__}: {exc}"
             ) from exc
-        body = json.dumps(encoded, indent=2, allow_nan=False)
         try:
             atomic_create(path, lambda tmp: tmp.write_text(body, encoding="utf-8"))
         except FileExistsError as exc:
@@ -155,9 +166,18 @@ def decode_g100_report(obj: Mapping[str, Any]) -> G100Report:
     )
 
 
+def _diagnostic(value: Any) -> str | None:
+    """A reason or error made safe to write; anything but None or a str is refused (TypeError)."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TypeError(f"expected a string or None, got {type(value).__name__}")
+    return json_safe(value)
+
+
 def _str(value: Any) -> str:
     if not isinstance(value, str):
-        raise TypeError(f"expected a string, got {value!r}")
+        raise TypeError(f"expected a string, got {type(value).__name__}")
     return value
 
 

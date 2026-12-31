@@ -504,6 +504,31 @@ def test_accepted_without_an_order_id_raises(payload: Any) -> None:
         _broker(post=FakePost(FakeResponse(200, payload))).submit(REQUEST)
 
 
+@pytest.mark.parametrize("source", ["constructor-secret", "env-credential"])
+def test_r8_an_accepted_order_id_echoing_a_credential_is_refused(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    echoed = SECRET if source == "constructor-secret" else "env-credential-77"
+    if source == "env-credential":
+        monkeypatch.setenv("G100_APCA_API_SECRET_KEY", echoed)
+    post = FakePost(FakeResponse(200, {"id": f"ord-{echoed}-1"}))
+
+    with pytest.raises(BrokerError, match="POST /v2/orders") as caught:
+        _broker(post=post).submit(REQUEST)
+
+    assert echoed not in str(caught.value)
+
+
+def test_r8_a_duplicate_order_id_echoing_a_credential_is_refused() -> None:
+    get = FakeGet(FakeResponse(200, _existing(id=f"ord-{SECRET}-1")))
+    post = FakePost(FakeResponse(422, NOT_UNIQUE))
+
+    with pytest.raises(BrokerError, match="GET /v2/orders:by_client_order_id") as caught:
+        _broker(get, post).submit(REQUEST)
+
+    assert SECRET not in str(caught.value)
+
+
 def test_403_is_rejected_with_the_broker_message() -> None:
     post = FakePost(FakeResponse(403, {"code": 40310000, "message": "insufficient buying power"}))
     assert _broker(post=post).submit(REQUEST) == _result(

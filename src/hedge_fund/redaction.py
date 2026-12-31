@@ -1,17 +1,20 @@
 """Masking of the Alpaca credentials in text that is printed or saved.
 
-Reads ``G100_APCA_*`` / ``APCA_*`` from the environment, so it lives outside ``engine/``. Every
-function is total: a credential that cannot be escaped one way is still masked the other ways.
+Reads ``G100_APCA_*`` (or the env var names the caller passes) from the environment, never the
+stock ``APCA_*``, so it lives outside ``engine/``. Every function is total: a credential that
+cannot be escaped one way is still masked the other ways.
 """
 
 from __future__ import annotations
 
+import functools
+import heapq
 import json
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 
-_APCA_ENV_PREFIXES = ("G100_APCA_", "APCA_")
+_G100_ENV_PREFIX = "G100_APCA_"
 _MIN_SECRET_LENGTH = 4
 MASK = "<redacted>"
 
@@ -22,8 +25,9 @@ _BODY_BUILDERS: tuple[Callable[[str], str], ...] = (
     lambda s: s.encode("ascii", "backslashreplace").decode("ascii"),
     lambda s: json.dumps(s)[1:-1],
     lambda s: json.dumps(s, ensure_ascii=False)[1:-1],
-    lambda s: repr(s.encode("utf-8"))[2:-1],
+    lambda s: repr(s.encode("utf-8", "surrogateescape"))[2:-1],
 )
+_MASKS = (MASK, "[redacted]", "***", "#")
 
 
 def _quote_forms(body: str) -> set[str]:
@@ -36,18 +40,25 @@ def _escaped_variants(secret: str) -> set[str]:
     """Every form ``secret`` can take once repr()/ascii()/JSON/unicode-escape has been applied."""
     variants = {secret}
     for build in _BODY_BUILDERS:
-        try:
-            variants |= _quote_forms(build(secret))
-        except Exception:  # noqa: BLE001, S112  # one unencodable form must not stop the rest
-            continue
+        variants |= _quote_forms(build(secret))  # env text: surrogateescape-clean, never raises
     return variants
 
 
-def _secret_variants() -> list[str]:
-    """Every raw and escaped form of every set credential, in a fixed order."""
+def g100_credential_names() -> list[str]:
+    """The ``G100_APCA_*`` names set in the environment. Names only: no value is read."""
+    return [name for name in os.environ if name.startswith(_G100_ENV_PREFIX)]
+
+
+def _secret_variants(names: Iterable[str] | None = None) -> list[str]:
+    """Every raw and escaped form of the credentials in the env vars ``names``, in a fixed order.
+
+    ``names`` defaults to the ``G100_APCA_*`` names; a name that is not set is skipped. Only
+    these names are read, so the stock ``APCA_*`` secret is never touched unless named.
+    """
     found: set[str] = set()
-    for name, value in os.environ.items():
-        if not name.startswith(_APCA_ENV_PREFIXES):
+    for name in g100_credential_names() if names is None else names:
+        value = os.environ.get(name)
+        if value is None:
             continue
         for base in {value, value.strip()}:
             if len(base.strip()) >= _MIN_SECRET_LENGTH:
@@ -55,31 +66,135 @@ def _secret_variants() -> list[str]:
     return sorted(found)
 
 
-def _merged_spans(text: str, variants: list[str]) -> list[tuple[int, int]]:
-    """The spans of ``text`` covered by any variant (overlaps included), merged when touching."""
-    spans: list[tuple[int, int]] = []
-    for variant in variants:
-        at = text.find(variant)
-        while at != -1:
-            spans.append((at, at + len(variant)))
-            at = text.find(variant, at + 1)
-    merged: list[tuple[int, int]] = []
-    for start, end in sorted(spans):
-        if merged and start <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+@functools.lru_cache(maxsize=256)
+def _smallest_period(pattern: str) -> int:
+    """The smallest ``p`` with ``pattern[i] == pattern[i + p]`` throughout (KMP failure function)."""
+    fail = [0] * len(pattern)
+    for i in range(1, len(pattern)):
+        k = fail[i - 1]
+        while k and pattern[i] != pattern[k]:
+            k = fail[k - 1]
+        fail[i] = k + (pattern[i] == pattern[k])
+    return len(pattern) - fail[-1]
+
+
+def _periodic_end(text: str, start: int, period: int, known: int) -> int:
+    """The end of the longest ``period``-periodic stretch of ``text`` from ``start``.
+
+    ``text[start:known]`` is already known to be periodic. Compares slices in doubling steps, then
+    bisects, so a long stretch costs a handful of C-speed comparisons.
+    """
+    size = len(text)
+    good, step = known, 64
+    while good < size:
+        high = min(good + step, size)
+        if text[good:high] != text[good - period : high - period]:
+            break
+        good, step = high, step * 2
+    else:
+        return size
+    while high - good > 1:
+        mid = (good + high) // 2
+        if text[good:mid] == text[good - period : mid - period]:
+            good = mid
         else:
-            merged.append((start, end))
-    return merged
+            high = mid
+    return good
 
 
-def redacted(text: str) -> str:
-    """``text`` with every set credential, raw or escaped, replaced by one ``<redacted>`` per run."""
+def _next_hit(text: str, variant: str, at: int) -> tuple[int, int, int] | None:
+    """The first hit of ``variant`` from ``at``: ``(start, end, last_start)``.
+
+    A run of hits spaced by the variant's smallest period is one hit (they overlap, so their
+    union is one span); the next search starts after the run's last hit, never one char on.
+    """
+    start = text.find(variant, at)
+    if start == -1:
+        return None
+    size, period = len(variant), _smallest_period(variant)
+    if period == size:
+        return start, start + size, start
+    extra = (_periodic_end(text, start, period, start + size) - start - size) // period
+    return start, start + size + extra * period, start + extra * period
+
+
+def _merged_spans(text: str, variants: list[str]) -> Iterator[tuple[int, int]]:
+    """The spans of ``text`` covered by any variant (overlaps included), merged when touching.
+
+    Hits are merged as they are found (a heap of each variant's next hit), never all stored.
+    """
+    heap: list[tuple[int, int, int, str]] = []
+    for variant in variants:
+        hit = _next_hit(text, variant, 0)
+        if hit is not None:
+            heap.append((*hit, variant))
+    heapq.heapify(heap)
+    current: tuple[int, int] | None = None
+    while heap:
+        start, end, last, variant = heapq.heappop(heap)
+        if current is not None and start <= current[1]:
+            current = (current[0], max(end, current[1]))
+        else:
+            if current is not None:
+                yield current
+            current = (start, end)
+        hit = _next_hit(text, variant, last + 1)
+        if hit is not None:
+            heapq.heappush(heap, (*hit, variant))
+    if current is not None:
+        yield current
+
+
+def _masked_with(text: str, variants: list[str], mask: str) -> str:
     pieces: list[str] = []
     pos = 0
-    for start, end in _merged_spans(text, _secret_variants()):
-        pieces += [text[pos:start], MASK]
+    for start, end in _merged_spans(text, variants):
+        pieces += [text[pos:start], mask]
         pos = end
-    return "".join([*pieces, text[pos:]])
+    pieces.append(text[pos:])
+    return "".join(pieces)
+
+
+def _holds_any(text: str, variants: list[str]) -> bool:
+    return any(variant in text for variant in variants)
+
+
+def _redact(plain: str, variants: list[str]) -> str:
+    for mask in _MASKS:
+        out = _masked_with(plain, variants, mask)
+        if not _holds_any(out, variants):
+            return out
+    return ""
+
+
+def redacted(text: str, names: Iterable[str] | None = None) -> str:
+    """``text`` with every set credential, raw or escaped, replaced by one ``<redacted>`` per run.
+
+    The credentials are those of the env vars ``names`` (default: the ``G100_APCA_*`` ones).
+    The mask must not hold or rebuild a credential with its neighbours: another mask is tried
+    then, and if none is safe the whole text is dropped.
+    """
+    # an exact str: a subclass override is never called
+    return _redact(str.__str__(text), _secret_variants(names))
+
+
+def json_safe(text: str, names: Iterable[str] | None = None) -> str:
+    """``text`` redacted, or wholly masked if its JSON string still holds a credential.
+
+    Redaction runs on the raw text (a lone surrogate may be part of a credential), then lone
+    surrogates are spelled out so the text encodes as UTF-8. The string is checked as the
+    report writer emits it, ``json.dumps(..., ensure_ascii=False)`` with its quotes, once per
+    candidate: JSON escaping can rebuild a credential from text that held none, so the masks
+    are tried in turn and the empty string is the last resort.
+    """
+    variants = _secret_variants(names)
+    plain = _redact(str.__str__(text), variants)
+    plain = plain.encode("utf-8", "backslashreplace").decode("utf-8")
+    return next(
+        candidate
+        for candidate in (plain, *_MASKS, "")
+        if not _holds_any(json.dumps(candidate, ensure_ascii=False), variants)
+    )
 
 
 def one_line(text: str) -> str:
@@ -94,9 +209,9 @@ def one_line(text: str) -> str:
     )
 
 
-def safe_line(text: str) -> str:
+def safe_line(text: str, names: Iterable[str] | None = None) -> str:
     """One printable line with no credential: the escaping cannot rebuild what was masked."""
-    return redacted(one_line(redacted(text)))
+    return redacted(one_line(redacted(text, names)), names)
 
 
 def describe_cause(exc: BaseException | None) -> str:

@@ -27,6 +27,7 @@ from hedge_fund.domain.g100 import (
 from hedge_fund.domain.orders import Holding, Order, OrderAction, OrderPlan
 from hedge_fund.domain.risk import Violation
 from hedge_fund.ports.g100_reports import G100ReportStore
+from hedge_fund.redaction import _secret_variants
 from tests.g100_factories import AS_OF, leg, report
 
 
@@ -95,6 +96,217 @@ def test_a_saved_report_masks_a_credential_echoed_in_a_failed_leg_reason(
     assert saved_leg.reason is not None
     assert saved_leg.reason.startswith("bad <redacted>")
     assert saved_leg.reason.endswith(" end")
+
+
+def test_r6_a_saved_report_masks_a_credential_in_the_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in [n for n in os.environ if n.startswith(("APCA_", "G100_APCA_"))]:
+        monkeypatch.delenv(name)  # an inherited credential must not change the masked text
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "err-secret-value")
+    store = JsonG100ReportStore(tmp_path)
+
+    store.save(report(error="RuntimeError: rejected key err-secret-value"))
+
+    [path] = (tmp_path / "runs").glob("*.json")
+    assert "err-secret-value" not in path.read_text(encoding="utf-8")
+    [loaded] = store.load_all()
+    assert loaded.error == "RuntimeError: rejected key <redacted>"
+
+
+def test_r6_json_escaping_does_not_rebuild_a_credential_in_the_saved_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "ab\\ncd-key"  # a literal backslash-n inside the credential
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
+    rebuilt = dataclasses.replace(
+        leg("SPY", SubmitStatus.REJECTED),
+        reason="bad ab\ncd-key end",  # a real newline
+    )
+    store = JsonG100ReportStore(tmp_path)
+
+    store.save(report(orders=(rebuilt,)))
+
+    [path] = (tmp_path / "runs").glob("*.json")
+    text = path.read_text(encoding="utf-8")
+    assert secret not in text
+    assert json.dumps(secret)[1:-1] not in text
+
+
+def test_r6_a_non_str_failed_leg_reason_is_a_validation_value_error(tmp_path: Path) -> None:
+    bad = dataclasses.replace(leg("SPY", SubmitStatus.REJECTED), reason=123)  # type: ignore[arg-type]
+    store = JsonG100ReportStore(tmp_path)
+
+    with pytest.raises(ValueError, match=r"G100 report would not decode"):
+        store.save(report(orders=(bad,)))
+
+
+def test_r7_a_credential_inside_operational_fields_leaves_them_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "-buy-")  # inside every buy client order ID
+    original = _full()
+    store = JsonG100ReportStore(tmp_path)
+
+    store.save(original)
+
+    assert store.load_all() == (original,)
+
+
+def test_r7_a_credential_that_is_a_json_escape_tail_does_not_break_the_saved_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "u00e9")
+    original = report(error="RuntimeError: caf\u00e9")
+    store = JsonG100ReportStore(tmp_path)
+
+    store.save(original)
+
+    [path] = (tmp_path / "runs").glob("*.json")
+    text = path.read_text(encoding="utf-8")
+    assert "u00e9" not in text
+    assert json.loads(text)["error"] == "RuntimeError: caf\u00e9"
+    assert store.load_all() == (original,)
+
+
+def test_r7_a_credential_equal_to_a_required_key_keeps_every_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "client_order_id")
+    original = _full()
+    store = JsonG100ReportStore(tmp_path)
+
+    store.save(original)
+
+    [path] = (tmp_path / "runs").glob("*.json")
+    assert '"client_order_id"' in path.read_text(encoding="utf-8")
+    assert store.load_all() == (original,)
+
+
+@pytest.mark.parametrize("reason", [date(2025, 3, 31), 1.5], ids=["date", "float"])
+def test_r7_a_non_str_failed_leg_reason_is_refused_whatever_it_serializes_to(
+    tmp_path: Path, reason: Any
+) -> None:
+    bad = dataclasses.replace(leg("SPY", SubmitStatus.REJECTED), reason=reason)
+    store = JsonG100ReportStore(tmp_path)
+
+    with pytest.raises(ValueError, match=r"G100 report would not decode"):
+        store.save(report(orders=(bad,)))
+
+    assert not (tmp_path / "runs").exists() or not list((tmp_path / "runs").glob("*.json"))
+
+
+@pytest.mark.parametrize("saver", ["save", "save_intent"])
+def test_r8_a_saved_report_masks_a_credential_in_the_tracking_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saver: str
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "tracking-secret-value")
+    original = report(
+        tracking_excluded=True,
+        tracking=TrackingExcluded(
+            "tracking unavailable: bad key tracking-secret-value", date(2025, 2, 28), 99_000.0
+        ),
+    )
+    store = JsonG100ReportStore(tmp_path)
+
+    getattr(store, saver)(original)
+
+    [path] = (tmp_path / "runs").glob("*.json")
+    assert "tracking-secret-value" not in path.read_text(encoding="utf-8")
+    [loaded] = store.load_all()
+    assert loaded == dataclasses.replace(
+        original,
+        tracking=TrackingExcluded(
+            "tracking unavailable: bad key <redacted>", date(2025, 2, 28), 99_000.0
+        ),
+    )
+
+
+def test_r8_a_credential_written_with_its_quote_marks_is_not_in_the_saved_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", '"quoted"')
+    store = JsonG100ReportStore(tmp_path)
+
+    store.save(report(error="quoted"))
+
+    [path] = (tmp_path / "runs").glob("*.json")
+    assert '"quoted"' not in path.read_text(encoding="utf-8")
+
+
+def test_r8_a_surrogate_escaped_credential_is_not_in_the_saved_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "caf\u00e9\udcffline\nend"
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
+    store = JsonG100ReportStore(tmp_path)
+
+    store.save(report(error=f"rejected key {secret} twice"))
+
+    [path] = (tmp_path / "runs").glob("*.json")
+    text = path.read_text(encoding="utf-8")
+    for variant in _secret_variants():
+        assert variant not in text
+    assert json.loads(text)["error"] == "rejected key <redacted> twice"
+
+
+def test_r8_a_lone_surrogate_in_an_operational_field_does_not_lose_the_report(
+    tmp_path: Path,
+) -> None:
+    odd = dataclasses.replace(leg("SPY", SubmitStatus.ACCEPTED), broker_order_id="ord-\ud800-1")
+    store = JsonG100ReportStore(tmp_path)
+
+    refusal: ValueError | None = None
+    try:
+        store.save(report(orders=(odd,)))
+    except ValueError as exc:
+        refusal = exc
+
+    if refusal is None:
+        [path] = (tmp_path / "runs").glob("*.json")
+        json.loads(path.read_bytes().decode("utf-8"))
+        return
+    # refusing is allowed, but as the module's error and before anything is written
+    assert type(refusal) is ValueError, type(refusal)
+    assert "would not decode" in str(refusal)
+    assert not (tmp_path / "runs").exists() or not list((tmp_path / "runs").iterdir())
+
+
+class _Opaque:
+    def __repr__(self) -> str:
+        return "OPAQUE-REPR-CONTENT"
+
+
+class _BrokenRepr:
+    def __repr__(self) -> str:
+        raise RuntimeError("repr exploded")
+
+
+def test_r8_the_validation_error_does_not_echo_a_non_str_diagnostic(tmp_path: Path) -> None:
+    store = JsonG100ReportStore(tmp_path)
+
+    with pytest.raises(ValueError, match=r"G100 report would not decode") as caught:
+        store.save(report(error=_Opaque()))  # type: ignore[arg-type]
+
+    assert "OPAQUE-REPR-CONTENT" not in str(caught.value)
+
+
+@pytest.mark.parametrize("where", ["error", "reason"])
+def test_r8_a_diagnostic_whose_repr_raises_is_the_module_value_error(
+    tmp_path: Path, where: str
+) -> None:
+    store = JsonG100ReportStore(tmp_path)
+    bad = _BrokenRepr()
+    if where == "error":
+        broken = report(error=bad)  # type: ignore[arg-type]
+    else:
+        failed = dataclasses.replace(leg("SPY", SubmitStatus.REJECTED), reason=bad)  # type: ignore[arg-type]
+        broken = report(orders=(failed,))
+
+    with pytest.raises(ValueError, match=r"G100 report would not decode"):
+        store.save(broken)
+
+    assert not (tmp_path / "runs").exists() or not list((tmp_path / "runs").glob("*.json"))
 
 
 def test_the_flags_and_an_excluded_tracking_block_round_trip(tmp_path: Path) -> None:

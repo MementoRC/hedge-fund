@@ -55,15 +55,24 @@ def _secret_variants(names: Iterable[str] | None = None) -> list[str]:
     ``names`` defaults to the ``G100_APCA_*`` names; a name that is not set is skipped. Only
     these names are read, so the stock ``APCA_*`` secret is never touched unless named.
     """
+    chosen = g100_credential_names() if names is None else names
+    values = (os.environ.get(name) for name in chosen)
+    return _variants_of(value for value in values if value is not None)
+
+
+def _variants_of(values: Iterable[str]) -> list[str]:
+    """Every raw and escaped form of the secrets ``values`` (those of 4+ chars), in a fixed order."""
     found: set[str] = set()
-    for name in g100_credential_names() if names is None else names:
-        value = os.environ.get(name)
-        if value is None:
-            continue
+    for value in values:
         for base in {value, value.strip()}:
             if len(base.strip()) >= _MIN_SECRET_LENGTH:
                 found |= _escaped_variants(base)
     return sorted(found)
+
+
+def holds_secret(text: str, secrets: Iterable[str]) -> bool:
+    """Whether ``text`` holds one of the explicit ``secrets``, raw or escaped. No env is read."""
+    return _holds_any(text, _variants_of(secrets))
 
 
 @functools.lru_cache(maxsize=256)

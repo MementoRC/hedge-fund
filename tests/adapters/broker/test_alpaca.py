@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import inspect
+import json
 import time
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -571,6 +572,45 @@ def test_r9_a_stock_status_lookup_accepts_an_id_holding_an_unrelated_g100_value(
     found = _broker(get).order_status(SCID)
 
     assert found.broker_order_id == "ord-env-credential-77-1"
+
+
+_ODD_SECRET = "s\u00e9cret'\"\\key\n"  # noqa: S105  # nosec B105 (fake test key)
+
+
+def _odd_broker(get: FakeGet | None = None, post: FakePost | None = None) -> AlpacaPaperBroker:
+    return AlpacaPaperBroker(
+        KEY_ID,
+        _ODD_SECRET,
+        get=get if get is not None else FakeGet(),
+        post=post if post is not None else FakePost(),
+        clock=FakeTime().clock,
+        sleep=FakeTime().sleep,
+    )
+
+
+@pytest.mark.parametrize(
+    "echo",
+    [
+        repr(_ODD_SECRET)[1:-1],
+        json.dumps(_ODD_SECRET)[1:-1],
+        ascii(_ODD_SECRET)[1:-1],
+    ],
+    ids=["repr", "json", "ascii"],
+)
+def test_r10_an_id_echoing_an_escaped_form_of_the_broker_secret_is_refused(echo: str) -> None:
+    post = FakePost(FakeResponse(200, {"id": f"ord-{echo}-1"}))
+
+    with pytest.raises(BrokerError, match="echoes a credential"):
+        _odd_broker(post=post).submit(REQUEST)
+
+
+def test_r10_a_status_lookup_id_echoing_a_credential_is_order_data_not_a_broker_failure() -> None:
+    get = FakeGet(FakeResponse(200, _order(id=f"ord-{SECRET}-2")))
+
+    with pytest.raises(OrderDataError, match="echoes a credential") as caught:
+        _broker(get).order_status(SCID)
+
+    assert SECRET not in str(caught.value)
 
 
 def test_403_is_rejected_with_the_broker_message() -> None:

@@ -931,7 +931,7 @@ def g100_cycle(
         typer.echo(f"error: the G100 report was not saved: {cause}", err=True)
         raise typer.Exit(1) from exc
     except G100RefusedError as exc:
-        _fail(f"{exc} [{exc.status.value}]; the report is under {runs}", exc)
+        _fail(f"{_safe_line(str(exc))} [{exc.status.value}]; the report is under {runs}", exc)
     except KeyboardInterrupt as exc:
         _fail(f"interrupted; the partial report is under {runs}", exc)
     except Exception as exc:
@@ -959,7 +959,10 @@ def _g100_summary(report: G100Report, runs: Path) -> str:
     if report.planned_orders is not None:
         lines.append(plan_summary(report.planned_orders, report.pre_trade_equity or 0.0).rstrip())
     lines += [_g100_leg_line(leg) for leg in report.orders]
-    lines += [f"  veto {violation.check}: {violation.detail}" for violation in report.violations]
+    lines += [
+        f"  veto {violation.check}: {_safe_line(violation.detail)}"
+        for violation in report.violations
+    ]
     lines += [f"tracking: {_tracking_text(report.tracking)}", f"reports: {runs}"]
     return "\n".join(lines)
 

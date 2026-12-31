@@ -13,7 +13,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from datetime import UTC, date
 from pathlib import Path
 from typing import Any
@@ -92,10 +92,14 @@ class JsonG100ReportStore:
             )
             body = json.dumps(encoded, indent=2, allow_nan=False, ensure_ascii=False)
             # a lone surrogate (an operational field) would not encode as UTF-8: JSON-escape it
-            escaped = _escape_surrogates(body)
-            if escaped != body and holds_credential(escaped):
-                raise ValueError("the surrogate escapes would spell a configured credential")
-            body = escaped
+            body = _escape_surrogates(body)
+            # an operational value is never rewritten: one that holds a credential as it is stays
+            # (an id may legitimately contain a short configured value), but the escaping must not
+            # build one, and a broker-supplied symbol or a veto text must not hold one at all
+            if any(_escape_builds_credential(text) for text in _string_values(encoded)):
+                raise ValueError("the JSON escapes would spell a configured credential")
+            if any(_spells_credential(text) for text in _broker_text(report)):
+                raise ValueError("a symbol or veto text holds a configured credential")
             loaded = json.loads(body)
             if _escape_surrogates(json.dumps(loaded, indent=2, ensure_ascii=False)) != body:
                 raise ValueError("the text would not read back exactly")
@@ -174,6 +178,41 @@ def decode_g100_report(obj: Mapping[str, Any]) -> G100Report:
 
 def _escape_surrogates(text: str) -> str:
     return _LONE_SURROGATE.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
+
+
+def _string_values(node: Any) -> Iterator[str]:
+    """Every string VALUE under ``node``; object keys are field names, never checked."""
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, Mapping):
+        for item in node.values():
+            yield from _string_values(item)
+    elif isinstance(node, list | tuple):
+        for item in node:
+            yield from _string_values(item)
+
+
+def _written(value: str) -> str:
+    return _escape_surrogates(json.dumps(value, ensure_ascii=False))
+
+
+def _escape_builds_credential(value: str) -> bool:
+    """Whether the written form of ``value`` holds a credential that ``value`` itself does not."""
+    return holds_credential(_written(value)) and not holds_credential(value)
+
+
+def _spells_credential(value: str) -> bool:
+    """Whether ``value`` holds a credential as it is, or as it is written to the file."""
+    return holds_credential(value) or holds_credential(_written(value))
+
+
+def _broker_text(report: G100Report) -> Iterator[str]:
+    """The texts that come from the broker and are printed: symbols and veto checks / details."""
+    for holding in report.holdings:
+        yield _str(holding.ticker)
+    for violation in report.violations:
+        yield _str(violation.check)
+        yield _str(violation.detail)
 
 
 def _diagnostic(value: Any) -> str | None:

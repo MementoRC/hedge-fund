@@ -26,10 +26,11 @@ from hedge_fund.adapters.ledger import JsonFillStore
 from hedge_fund.domain.execution import SubmitStatus
 from hedge_fund.domain.g100 import G100Leg, G100Report, G100Status, TrackingExcluded
 from hedge_fund.domain.orders import OrderAction
+from hedge_fund.domain.risk import Violation
 from hedge_fund.ports.data import DataProviderError
 from hedge_fund.ports.g100_reports import G100ReportStore
 from hedge_fund.redaction import one_line
-from hedge_fund.services.g100_cycle import G100Keys
+from hedge_fund.services.g100_cycle import G100Keys, G100RefusedError
 from tests.cycle_world import Clock
 from tests.g100_factories import leg as g100_leg
 from tests.g100_factories import report as g100_report
@@ -834,6 +835,40 @@ def test_r9_the_tracking_reason_never_prints_a_credential(
     result = _at(world)
 
     assert "tracking: excluded" in result.stdout
+    assert secret not in result.stdout
+    assert secret not in result.stderr
+
+
+def test_r10_a_refusal_echoing_a_credential_never_prints_it(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "g100-secret-r10"  # noqa: S105  # nosec B105 (fake test key)
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
+
+    def refuse(deps: object, options: object) -> G100Report:
+        raise G100RefusedError(f"asset_class {secret!r} is not us_equity")
+
+    monkeypatch.setattr(cli, "run_g100_cycle", refuse)
+
+    result = _at(world)
+
+    assert result.exit_code == 1
+    assert "asset_class" in result.stderr
+    assert secret not in result.stdout
+    assert secret not in result.stderr
+
+
+def test_r10_a_veto_text_echoing_a_credential_never_prints_it(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "g100-secret-r10"  # noqa: S105  # nosec B105 (fake test key)
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
+    vetoed = g100_report(violations=(Violation("weight:X", 0.3, 0.2, f"{secret} too big"),))
+    monkeypatch.setattr(cli, "run_g100_cycle", lambda deps, options: vetoed)
+
+    result = _at(world)
+
+    assert "veto weight:X" in result.stdout
     assert secret not in result.stdout
     assert secret not in result.stderr
 

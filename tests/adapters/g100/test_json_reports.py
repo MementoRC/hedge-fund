@@ -319,6 +319,55 @@ def test_r9_a_lone_surrogate_id_is_saved_and_reads_back_exactly(tmp_path: Path) 
     assert loaded.orders[0].broker_order_id == "ord-\ud800-1"
 
 
+def test_r10_a_position_symbol_echoing_a_credential_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "g100-secret-r10")
+
+    with pytest.raises(ValueError, match="would not decode") as caught:
+        JsonG100ReportStore(tmp_path).save(report(holdings=(Holding("X-g100-secret-r10", 3),)))
+
+    assert "g100-secret-r10" not in str(caught.value)
+    assert _nothing_written(tmp_path)
+
+
+def test_r10_a_veto_detail_echoing_a_credential_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "g100-secret-r10")
+    vetoed = report(violations=(Violation("weight:X", 0.3, 0.2, "X-g100-secret-r10 too big"),))
+
+    with pytest.raises(ValueError, match="would not decode"):
+        JsonG100ReportStore(tmp_path).save(vetoed)
+
+    assert _nothing_written(tmp_path)
+
+
+def test_r10_an_escape_that_spells_a_credential_without_surrogates_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "ab\\ncd")  # a literal backslash and n
+    odd = dataclasses.replace(leg("SPY", SubmitStatus.ACCEPTED), broker_order_id="ab\ncd")
+
+    with pytest.raises(ValueError, match="would not decode"):
+        JsonG100ReportStore(tmp_path).save(report(orders=(odd,)))
+
+    assert _nothing_written(tmp_path)
+
+
+def test_r10_a_field_name_equal_to_a_credential_is_not_a_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "client_order_id")
+    odd = dataclasses.replace(leg("SPY", SubmitStatus.ACCEPTED), broker_order_id="ord-\ud800-1")
+    store = JsonG100ReportStore(tmp_path)
+
+    store.save(report(orders=(odd,)))
+
+    [loaded] = store.load_all()
+    assert loaded.orders[0].broker_order_id == "ord-\ud800-1"
+
+
 class _Opaque:
     def __repr__(self) -> str:
         return "OPAQUE-REPR-CONTENT"

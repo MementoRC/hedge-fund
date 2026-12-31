@@ -23,6 +23,7 @@ from hedge_fund.domain.execution import Account, OrderRequest, SubmitResult, Sub
 from hedge_fund.domain.ledger import OrderState, OrderStatus
 from hedge_fund.domain.orders import Holding, OrderAction
 from hedge_fund.ports.broker import BrokerError, OrderDataError
+from hedge_fund.redaction import holds_secret
 
 BASE_URL = "https://paper-api.alpaca.markets"
 KEY_ID_ENV = "APCA_API_KEY_ID"
@@ -222,7 +223,7 @@ class AlpacaPaperBroker:
         except ValueError as exc:
             raise OrderDataError(f"GET {LOOKUP_PATH}: invalid JSON: {exc}") from exc
         found = _order_status(body, client_order_id)
-        self._clean_id(found.broker_order_id or "", f"GET {LOOKUP_PATH}")
+        self._clean_id(found.broker_order_id or "", f"GET {LOOKUP_PATH}", OrderDataError)
         return found
 
     def _resolve_422(self, request: OrderRequest, reason: str) -> SubmitResult:
@@ -249,14 +250,16 @@ class AlpacaPaperBroker:
         order_id = self._clean_id(order_id, what)
         return _result(request, SubmitStatus.DUPLICATE, broker_order_id=order_id)
 
-    def _clean_id(self, order_id: str, what: str) -> str:
+    def _clean_id(self, order_id: str, what: str, error: type[BrokerError] = BrokerError) -> str:
         """``order_id``, refused (never rewritten, never quoted) if it echoes a credential.
 
-        The credentials are this broker's own keys, the ones it sends: a G100 broker is built
-        with the G100 keys, a stock broker with the stock ones. No env var is read here.
+        The credentials are this broker's own keys, the ones it sends, raw or escaped: a G100
+        broker is built with the G100 keys, a stock broker with the stock ones. No env var is
+        read here. ``error`` is what is raised.
         """
-        if any(key in order_id for key in self._headers.values()):
-            raise BrokerError(f"{what}: the order id echoes a credential")
+        keys = self._headers.values()
+        if any(key in order_id for key in keys) or holds_secret(order_id, keys):
+            raise error(f"{what}: the order id echoes a credential")
         return order_id
 
     def _get_json(self, path: str) -> Any:

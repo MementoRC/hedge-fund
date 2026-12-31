@@ -38,7 +38,7 @@ from hedge_fund.domain.g100 import (
 )
 from hedge_fund.domain.orders import Holding, Order, OrderAction, OrderPlan
 from hedge_fund.domain.risk import Violation
-from hedge_fund.redaction import json_safe
+from hedge_fund.redaction import holds_credential, json_safe
 
 G100_RUNS_DIR = "runs"
 UNRESOLVED = "unresolved"
@@ -92,8 +92,14 @@ class JsonG100ReportStore:
             )
             body = json.dumps(encoded, indent=2, allow_nan=False, ensure_ascii=False)
             # a lone surrogate (an operational field) would not encode as UTF-8: JSON-escape it
-            body = _LONE_SURROGATE.sub(lambda m: f"\\u{ord(m.group()):04x}", body)
-            decode_g100_report(json.loads(body))
+            escaped = _escape_surrogates(body)
+            if escaped != body and holds_credential(escaped):
+                raise ValueError("the surrogate escapes would spell a configured credential")
+            body = escaped
+            loaded = json.loads(body)
+            if _escape_surrogates(json.dumps(loaded, indent=2, ensure_ascii=False)) != body:
+                raise ValueError("the text would not read back exactly")
+            decode_g100_report(loaded)
         except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:
             raise ValueError(
                 f"{path.name}: G100 report would not decode: {type(exc).__name__}: {exc}"
@@ -164,6 +170,10 @@ def decode_g100_report(obj: Mapping[str, Any]) -> G100Report:
         failed_stage=_optional_str(obj["failed_stage"]),
         error=_optional_str(obj["error"]),
     )
+
+
+def _escape_surrogates(text: str) -> str:
+    return _LONE_SURROGATE.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
 
 
 def _diagnostic(value: Any) -> str | None:

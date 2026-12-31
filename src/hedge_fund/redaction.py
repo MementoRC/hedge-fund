@@ -211,7 +211,13 @@ def one_line(text: str) -> str:
 
 def safe_line(text: str, names: Iterable[str] | None = None) -> str:
     """One printable line with no credential: the escaping cannot rebuild what was masked."""
+    names = None if names is None else tuple(names)  # a one-shot iterable serves both passes
     return redacted(one_line(redacted(text, names)), names)
+
+
+def holds_credential(text: str, names: Iterable[str] | None = None) -> bool:
+    """Whether ``text`` holds a set credential, raw or escaped."""
+    return _holds_any(text, _secret_variants(names))
 
 
 def describe_cause(exc: BaseException | None) -> str:

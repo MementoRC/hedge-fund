@@ -978,7 +978,7 @@ def _tracking_text(tracking: G100Tracking | TrackingExcluded | None) -> str:
             f"({tracking.tracking_diff:+.2%}), tracking error {error}, "
             f"cash {tracking.residual_cash_weight:.2%}"
         )
-    return "none" if tracking is None else f"excluded ({tracking.reason})"
+    return "none" if tracking is None else f"excluded ({_safe_line(tracking.reason)})"
 
 
 def _project_root() -> Path:

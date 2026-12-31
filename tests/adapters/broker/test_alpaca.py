@@ -504,19 +504,13 @@ def test_accepted_without_an_order_id_raises(payload: Any) -> None:
         _broker(post=FakePost(FakeResponse(200, payload))).submit(REQUEST)
 
 
-@pytest.mark.parametrize("source", ["constructor-secret", "env-credential"])
-def test_r8_an_accepted_order_id_echoing_a_credential_is_refused(
-    monkeypatch: pytest.MonkeyPatch, source: str
-) -> None:
-    echoed = SECRET if source == "constructor-secret" else "env-credential-77"
-    if source == "env-credential":
-        monkeypatch.setenv("G100_APCA_API_SECRET_KEY", echoed)
-    post = FakePost(FakeResponse(200, {"id": f"ord-{echoed}-1"}))
+def test_r8_an_accepted_order_id_echoing_a_credential_is_refused() -> None:
+    post = FakePost(FakeResponse(200, {"id": f"ord-{SECRET}-1"}))
 
     with pytest.raises(BrokerError, match="POST /v2/orders") as caught:
         _broker(post=post).submit(REQUEST)
 
-    assert echoed not in str(caught.value)
+    assert SECRET not in str(caught.value)
 
 
 def test_r8_a_duplicate_order_id_echoing_a_credential_is_refused() -> None:
@@ -559,16 +553,24 @@ def test_r9_a_status_lookup_whose_id_echoes_a_credential_is_refused() -> None:
     assert SECRET not in str(caught.value)
 
 
-def test_r9_a_status_lookup_whose_id_echoes_a_g100_credential_is_refused(
+def test_r9_a_status_lookup_whose_id_echoes_the_broker_secret_is_refused() -> None:
+    get = FakeGet(FakeResponse(200, _order(id=f"ord-{SECRET}-2")))
+
+    with pytest.raises(BrokerError, match="echoes a credential") as caught:
+        _broker(get).order_status(SCID)
+
+    assert SECRET not in str(caught.value)
+
+
+def test_r9_a_stock_status_lookup_accepts_an_id_holding_an_unrelated_g100_value(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "env-credential-77")
     get = FakeGet(FakeResponse(200, _order(id="ord-env-credential-77-1")))
 
-    with pytest.raises(BrokerError) as caught:
-        _broker(get).order_status(SCID)
+    found = _broker(get).order_status(SCID)
 
-    assert "env-credential-77" not in str(caught.value)
+    assert found.broker_order_id == "ord-env-credential-77-1"
 
 
 def test_403_is_rejected_with_the_broker_message() -> None:

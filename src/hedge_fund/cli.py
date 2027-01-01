@@ -147,6 +147,7 @@ from hedge_fund.ports.fundamentals import FundamentalsProviderError
 from hedge_fund.ports.lock import CycleLockedError
 from hedge_fund.redaction import describe_cause as _describe_cause
 from hedge_fund.redaction import safe_line as _safe_line
+from hedge_fund.redaction import safe_lines
 from hedge_fund.services.attribute import AttributeDeps, AttributionSaveError, run_attribute
 from hedge_fund.services.backtest import BacktestDeps, BacktestError, run_backtest
 from hedge_fund.services.backtest_coverage import store_coverage
@@ -937,7 +938,7 @@ def g100_cycle(
     typer.echo(_g100_summary(report, runs))
     failed = _g100_failed_legs(report)
     if report.status is G100Status.SUBMITTED and failed:
-        typer.echo(f"g100: {failed} order(s) failed; see report", err=True)
+        typer.echo(_safe_line(f"g100: {failed} order(s) failed; see report"), err=True)
         raise typer.Exit(G100_FAILED_LEGS_EXIT)
     raise typer.Exit(_G100_EXIT.get(report.status, 1))
 
@@ -962,8 +963,8 @@ def _g100_summary(report: G100Report, runs: Path) -> str:
         for violation in report.violations
     ]
     lines += [f"tracking: {_tracking_text(report.tracking)}", f"reports: {runs}"]
-    # every assembled line, labels and root path included (each field is escaped on its own first)
-    return "\n".join(_safe_line(line) for line in "\n".join(lines).split("\n"))
+    # the whole text, labels and root path included, is masked before it is split into lines
+    return safe_lines("\n".join(lines))
 
 
 def _g100_leg_line(leg: G100Leg) -> str:

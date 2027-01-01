@@ -995,6 +995,33 @@ def test_r13_the_save_error_line_is_masked_with_its_label(
     assert secret not in result.stderr
 
 
+def test_r14_the_failed_order_notice_is_masked_with_its_label(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "g100: 4 order(s) failed; see report"  # noqa: S105  # nosec B105 (fake test key)
+    monkeypatch.setenv("G100_APCA_EXTRA_TOKEN", secret)
+    world.alpaca.reject_sides = {"buy"}
+
+    result = _at(world)
+
+    assert result.exit_code == 3
+    assert secret not in result.stderr
+
+
+def test_r14_a_credential_with_a_newline_in_the_root_is_masked_in_the_summary(
+    world: G100World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    secret = "ro\not"  # noqa: S105  # nosec B105 (fake test key holding a newline)
+    monkeypatch.setenv("G100_APCA_EXTRA_TOKEN", secret)
+    monkeypatch.setattr(cli, "run_g100_cycle", lambda deps, options: g100_report())
+
+    result = _invoke("--root", str(tmp_path / secret))
+
+    assert result.exit_code == 0
+    assert secret not in result.stdout
+    assert "ro" + "\n" + "ot" not in result.stdout
+
+
 def test_build_g100_deps_wires_the_real_adapters(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

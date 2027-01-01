@@ -188,10 +188,14 @@ def _leaks(text: str, variants: list[str], *, ascii_json: bool = False) -> bool:
     return any(_holds_any(view, variants) for view in _views(text, ascii_json=ascii_json))
 
 
-def _safe_text(text: str, variants: list[str]) -> str:
+def _safe_text(text: str, variants: list[str], *, ascii_json: bool = False) -> str:
     """``text``, or the first fallback mask (else ``""``) when a view of ``text`` holds a variant."""
     return next(
-        (candidate for candidate in (text, *_MASKS) if not _leaks(candidate, variants)),
+        (
+            candidate
+            for candidate in (text, *_MASKS)
+            if not _leaks(candidate, variants, ascii_json=ascii_json)
+        ),
         "",
     )
 
@@ -248,6 +252,14 @@ def safe_line(text: str, names: Iterable[str] | None = None) -> str:
     return redacted(one_line(redacted(text, names)), names)
 
 
+def safe_lines(text: str, names: Iterable[str] | None = None) -> str:
+    """Several printable lines with no credential: masked as a whole before the lines are split,
+    so a credential holding a newline is found, then each line is escaped and the join re-checked."""
+    names = None if names is None else tuple(names)
+    lines = redacted(text, names).split("\n")
+    return redacted("\n".join(one_line(line) for line in lines), names)
+
+
 def written_form(text: str) -> str:
     """``text`` as the JSON report files hold it, without the string's own quotes.
 
@@ -266,9 +278,9 @@ def spells_credential(text: str, extra: Iterable[str] = ()) -> bool:
 
 def mask_secrets(text: str, secrets: Iterable[str]) -> str:
     """``text`` with the explicit ``secrets``, raw or escaped, masked; wholly masked when output
-    or JSON would rebuild one from it. No env is read, and it never raises."""
+    or JSON (UTF-8 or ASCII) would rebuild one from it. No env is read, and it never raises."""
     variants = _variants_of(secrets)
-    return _safe_text(_redact(str.__str__(text), variants), variants)
+    return _safe_text(_redact(str.__str__(text), variants), variants, ascii_json=True)
 
 
 def builds_credential(raw: str, written: str, names: Iterable[str] | None = None) -> bool:

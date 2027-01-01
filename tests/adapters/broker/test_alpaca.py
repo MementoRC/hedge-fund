@@ -9,6 +9,7 @@ import re
 import time
 from datetime import UTC, datetime
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -274,7 +275,7 @@ def test_gives_up_after_three_retries_on_transport_error(error: Exception) -> No
     get = FakeGet(*[error] * 4)
     with pytest.raises(BrokerError, match="gave up after 3 retries") as info:
         _broker(get).account()
-    assert info.value.__cause__ is error
+    assert info.value.__cause__ is None  # a Requests error carries its request: never chained
     assert len(get.calls) == 4
 
 
@@ -283,7 +284,7 @@ def test_other_request_errors_fail_without_retry() -> None:
     get = FakeGet(boom)
     with pytest.raises(BrokerError, match="GET /v2/account") as info:
         _broker(get).account()
-    assert info.value.__cause__ is boom
+    assert info.value.__cause__ is None  # a Requests error carries its request: never chained
     assert len(get.calls) == 1
 
 
@@ -1257,3 +1258,145 @@ def test_r13_a_retried_transport_error_whose_str_raises_a_credential_is_masked()
         _broker(FakeGet(*[_UnprintableConnection()] * 4)).account()
 
     assert SECRET not in str(caught.value)
+
+
+# --- round 14: the mechanism at the broker boundary ---------------------------------------------
+
+
+@pytest.mark.parametrize("field", ["symbol", "side", "status"])
+def test_r14_a_lookup_symbol_side_or_status_echoing_a_key_is_refused(field: str) -> None:
+    get = FakeGet(FakeResponse(200, _order(**{field: SECRET})))
+
+    with pytest.raises(OrderDataError, match="echoes a credential") as caught:
+        _broker(get).order_status(SCID)
+
+    assert SECRET not in str(caught.value)
+
+
+def test_r14_a_retried_requests_cause_is_dropped_whole() -> None:
+    sent = SimpleNamespace(headers=HEADERS)
+    error = requests.ConnectionError("down", request=sent)
+
+    with pytest.raises(BrokerError) as caught:
+        _broker(FakeGet(*[error] * 4)).account()
+
+    assert caught.value.__cause__ is None
+
+
+def test_r14_a_fatal_requests_error_with_request_headers_is_dropped_whole() -> None:
+    error = requests.exceptions.InvalidURL("bad", request=SimpleNamespace(headers=HEADERS))
+
+    with pytest.raises(BrokerError) as caught:
+        _broker(FakeGet(error)).account()
+
+    assert caught.value.__cause__ is None
+
+
+def test_r14_a_requests_error_deeper_in_a_chain_drops_the_cause() -> None:
+    outer = ValueError("clean")
+    outer.__cause__ = requests.ConnectionError("down")
+
+    assert _broker()._safe_cause(outer) is None
+
+
+def test_r14_a_position_symbol_that_normalises_into_a_key_is_refused() -> None:
+    get = FakeGet(FakeResponse(200, [_position(symbol="demo.key")]))
+
+    with pytest.raises(BrokerError, match="symbol holds a credential") as caught:
+        _keyed("DEMO-KEY", get).positions()
+
+    assert "DEMO" not in str(caught.value)
+
+
+def test_r14_a_one_letter_key_does_not_refuse_an_ordinary_symbol() -> None:
+    get = FakeGet(FakeResponse(200, [_position(symbol="AAPL")]))
+
+    assert _keyed("A", get).positions() == (Holding(ticker="AAPL", shares=10),)
+
+
+def test_r14_a_reason_the_ascii_json_spells_into_a_key_is_masked() -> None:
+    secret = "\\u00e9x"  # noqa: S105  # nosec B105 (fake key: a literal backslash-u)
+    post = FakePost(FakeResponse(403, {"message": "bad \u00e9x here"}))
+
+    result = _keyed(secret, post=post).submit(REQUEST)
+
+    assert result.reason is not None
+    assert secret not in json.dumps(result.reason)
+
+
+def test_r14_an_account_id_echoing_a_key_is_refused() -> None:
+    get = FakeGet(FakeResponse(200, {"equity": "1.0", "id": SECRET}))
+
+    with pytest.raises(BrokerError, match="echoes a credential") as caught:
+        _broker(get).account()
+
+    assert SECRET not in str(caught.value)
+
+
+def test_r14_an_existing_order_reason_is_masked() -> None:
+    secret = "existing order canceled"  # noqa: S105  # nosec B105 (fake test key)
+    post = FakePost(FakeResponse(422, NOT_UNIQUE))
+    get = FakeGet(FakeResponse(200, _existing(status="canceled", filled_qty="0")))
+
+    result = _keyed(secret, get, post).submit(REQUEST)
+
+    assert result.status is SubmitStatus.REJECTED
+    assert result.reason is not None
+    assert secret not in result.reason
+
+
+def test_r14_a_header_that_latin_1_cannot_encode_is_refused_before_any_send() -> None:
+    secret = "caf\u20ac-secret"  # noqa: S105  # nosec B105 (fake key)
+    get = FakeGet(FakeResponse(200, EQUITY))
+
+    with pytest.raises(BrokerError) as caught:
+        _keyed(secret, get).account()
+
+    assert secret not in str(caught.value)
+    assert get.calls == []
+
+
+class _BadJsonError(ValueError):
+    def __str__(self) -> str:
+        raise ValueError(SECRET)
+
+
+def test_r14_a_json_error_whose_str_raises_never_escapes_account() -> None:
+    with pytest.raises(BrokerError, match="invalid JSON") as caught:
+        _broker(FakeGet(FakeResponse(200, _BadJsonError()))).account()
+
+    assert SECRET not in str(caught.value)
+
+
+def test_r14_a_json_error_whose_str_raises_never_escapes_order_status() -> None:
+    with pytest.raises(OrderDataError, match="invalid JSON") as caught:
+        _broker(FakeGet(FakeResponse(200, _BadJsonError()))).order_status(SCID)
+
+    assert SECRET not in str(caught.value)
+
+
+class _CustomError(BrokerError):
+    def __init__(self, first: str, second: str) -> None:
+        super().__init__(f"{first} {second}")
+
+
+def test_r14_a_broker_error_subclass_with_a_custom_constructor_is_rebuilt_safely(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def boom(path: str) -> Any:
+        raise _CustomError("a", SECRET)
+
+    broker = _broker()
+    monkeypatch.setattr(broker, "_get_json", boom)
+
+    with pytest.raises(BrokerError) as caught:
+        broker.account()
+
+    assert SECRET not in str(caught.value)
+
+
+def test_r14_a_timestamp_that_overflows_utc_is_an_order_data_error() -> None:
+    body = _order(filled_at="0001-01-01T00:00:00+05:00")
+
+    with pytest.raises(OrderDataError, match="filled_at"):
+        _broker(FakeGet(FakeResponse(200, body))).order_status(SCID)

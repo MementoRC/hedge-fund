@@ -523,6 +523,18 @@ def test_r13_a_symbol_the_ascii_json_spells_as_the_credential_is_refused_before_
     assert not (world.root / "account").exists()
 
 
+def test_r14_the_approval_preview_is_masked_as_a_whole(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = "G100 rebalance for as_of 2025-03-31"  # noqa: S105  # nosec B105 (fake key)
+    monkeypatch.setenv("G100_APCA_EXTRA_TOKEN", token)
+
+    world.run()
+
+    assert world.gate.summaries
+    assert all(token not in summary for summary in world.gate.summaries)
+
+
 # --- steps 11-13 --------------------------------------------------------------------------
 
 

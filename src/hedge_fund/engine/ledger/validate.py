@@ -80,12 +80,11 @@ def _filled_shares(status: OrderStatus, order: Order) -> int:
     filled = status.filled_shares
     if not filled.is_finite() or filled != filled.to_integral_value():
         raise ValueError(f"filled_shares {filled} is not a whole number")
-    shares = int(filled)
-    if shares > order.shares:
-        raise ValueError(f"filled_shares {shares} exceeds the {order.shares} requested")
-    if shares < 0 or (shares > 0) != (status.state in _FILLING):
-        raise ValueError(f"{status.state.value} with {shares} filled shares")
-    return shares
+    if filled > order.shares:  # compared as a Decimal: an exponent form never reaches int()
+        raise ValueError(f"filled_shares {filled} exceeds the {order.shares} requested")
+    if filled < 0 or (filled > 0) != (status.state in _FILLING):
+        raise ValueError(f"{status.state.value} with {filled} filled shares")
+    return int(filled)
 
 
 def _priced(status: OrderStatus) -> tuple[float, datetime]:

@@ -83,7 +83,7 @@ from hedge_fund.ports.etf_prices import EtfBarsProvider
 from hedge_fund.ports.g100_reports import G100ReportStore
 from hedge_fund.ports.ledger import FillStore
 from hedge_fund.ports.lock import CycleLock
-from hedge_fund.redaction import spells_credential
+from hedge_fund.redaction import safe_lines, spells_credential
 from hedge_fund.services.execution import execute_plan
 
 FETCH_DAYS = 10  # calendar days of closes fetched, ending at the closed month's last day
@@ -609,7 +609,7 @@ def _approve_and_submit(
 ) -> G100Status:
     """Steps 10-12: console approval, the window re-check, then submission."""
     run.stage = "approval"
-    approved = deps.gate.confirm(plan_summary(plan, equity))
+    approved = deps.gate.confirm(safe_lines(plan_summary(plan, equity)))
     run.approval = Approval.APPROVED if approved else Approval.DECLINED
     if not approved:
         return G100Status.DECLINED

@@ -272,11 +272,27 @@ def test_r13_json_safe_never_raises_when_quote_variants_rule_out_every_mask(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "a\"'b")
-    for index, mask in enumerate(("<redacted>", "[redacted]", "***", "#")):
-        monkeypatch.setenv(f"G100_APCA_MASK_{index}", mask + "zz")
+    monkeypatch.setenv("G100_APCA_MASK_0", "<redacted>")  # the first two masks are credentials
+    monkeypatch.setenv("G100_APCA_MASK_1", "[redacted]")  # themselves, so each one collides
 
     assert json_safe("plain") == "plain"
-    assert json_safe("a\"'b") in {"<redacted>", "[redacted]", "***", "#", ""}
+    assert json_safe("a\"'b") == "***"  # the next safe mask, not the first or the empty string
+
+
+def test_r14_mask_secrets_drops_a_text_the_ascii_json_would_rebuild() -> None:
+    out = mask_secrets("bad \u00e9x", ["\\u00e9x"])
+
+    assert "\\u00e9x" not in json.dumps(out)
+
+
+def test_r14_safe_lines_masks_a_credential_holding_a_newline_before_splitting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from hedge_fund.redaction import safe_lines
+
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "abc\ndef")
+
+    assert safe_lines("x abc\ndef y\nnext\x1b") == "x <redacted> y\nnext\\x1b"
 
 
 def test_r8_json_safe_encodes_each_diagnostic_a_bounded_number_of_times(

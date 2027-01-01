@@ -3,13 +3,23 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import tracemalloc
 from typing import Any
 
 import pytest
 
-from hedge_fund.redaction import _secret_variants, json_safe, redacted, safe_line
+from hedge_fund.redaction import (
+    _secret_variants,
+    holds_secret,
+    json_safe,
+    mask_secrets,
+    redacted,
+    safe_line,
+    safe_str,
+    spells_credential,
+)
 
 
 def test_r9_safe_line_masks_a_credential_the_escaping_rebuilds_with_one_shot_names(
@@ -200,6 +210,73 @@ def test_r8_a_credential_with_a_surrogate_does_not_survive_redacted(
 
     for variant in _secret_variants():
         assert variant not in out
+
+
+def test_r13_a_credential_with_non_ascii_a_control_and_a_surrogate_is_caught_in_its_report_spelling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "ab\u00e9\x01\udc80"
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
+    spelled = "ab\u00e9\\u0001\\udc80"
+
+    assert spells_credential(f"x{spelled}y")
+    assert spelled not in mask_secrets(f"x{spelled}y", [secret])
+    assert spelled not in json_safe(f"x{spelled}y")
+
+
+def test_r13_a_symbol_the_ascii_json_spells_as_the_credential_is_caught(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "\\u00e9x")  # literal backslash-u
+
+    assert spells_credential("\u00e9x")
+    assert holds_secret("\u00e9x", ["\\u00e9x"])
+
+
+def test_r13_explicit_secrets_with_a_lone_high_surrogate_never_raise() -> None:
+    assert mask_secrets("hello", ["abc\ud800x"]) == "hello"
+    assert mask_secrets("a abc\ud800x b", ["abc\ud800x"]) == "a <redacted> b"
+
+
+def test_r13_mask_secrets_drops_a_text_the_ansi_strip_would_rebuild() -> None:
+    out = mask_secrets("bad test-\x1b[0msecret", ["test-secret"])
+
+    assert "test-secret" not in re.sub(r"\x1b\[[;?0-9]*[a-zA-Z]", "", out)
+
+
+def test_r13_safe_str_is_unprintable_for_a_hostile_str_but_lets_ctrl_c_through() -> None:
+    class _ExitsError(Exception):
+        def __str__(self) -> str:
+            raise SystemExit(1)
+
+    class _InterruptsError(Exception):
+        def __str__(self) -> str:
+            raise KeyboardInterrupt
+
+    assert safe_str(_ExitsError()) == "<unprintable>"
+    assert safe_str(ValueError("plain")) == "plain"
+    with pytest.raises(KeyboardInterrupt):
+        safe_str(_InterruptsError())
+
+
+def test_r13_json_safe_ignores_the_quotes_of_the_json_string(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", '"okay"')
+
+    assert json_safe("okay") == "okay"
+    assert json_safe('say "okay"') == "say <redacted>"
+
+
+def test_r13_json_safe_never_raises_when_quote_variants_rule_out_every_mask(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "a\"'b")
+    for index, mask in enumerate(("<redacted>", "[redacted]", "***", "#")):
+        monkeypatch.setenv(f"G100_APCA_MASK_{index}", mask + "zz")
+
+    assert json_safe("plain") == "plain"
+    assert json_safe("a\"'b") in {"<redacted>", "[redacted]", "***", "#", ""}
 
 
 def test_r8_json_safe_encodes_each_diagnostic_a_bounded_number_of_times(

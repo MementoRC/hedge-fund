@@ -909,8 +909,10 @@ def g100_cycle(
         _fail(f"cannot inspect --root {root}: {type(exc).__name__}: {exc}", exc)
     if is_stock_root:
         typer.echo(
-            f"error: --root {root} is the stock cycle's root or holds its reports; "
-            "use a separate G100 root",
+            _safe_line(
+                f"error: --root {root} is the stock cycle's root or holds its reports; "
+                "use a separate G100 root"
+            ),
             err=True,
         )
         raise typer.Exit(1)
@@ -925,17 +927,13 @@ def g100_cycle(
         report = run_g100_cycle(build_g100_deps(root), options)
     except G100ReportSaveError as exc:
         typer.echo(_g100_summary(exc.report, runs))
-        # Redact the raw text first; repr() would escape a credential out of its own match.
-        cause = _safe_line(_describe_cause(exc.__cause__))
-        typer.echo(f"error: the G100 report was not saved: {cause}", err=True)
-        raise typer.Exit(1) from exc
+        _fail(f"the G100 report was not saved: {_describe_cause(exc.__cause__)}", exc)
     except G100RefusedError as exc:
-        _fail(_safe_line(f"{exc} [{exc.status.value}]; the report is under {runs}"), exc)
+        _fail(f"{exc} [{exc.status.value}]; the report is under {runs}", exc)
     except KeyboardInterrupt as exc:
         _fail(f"interrupted; the partial report is under {runs}", exc)
     except Exception as exc:
-        # the whole line, with its ANSI codes escaped first: Click strips them again on output
-        _fail(_safe_line(f"{type(exc).__name__}: {exc}; the partial report is under {runs}"), exc)
+        _fail(f"{type(exc).__name__}: {exc}; the partial report is under {runs}", exc)
     typer.echo(_g100_summary(report, runs))
     failed = _g100_failed_legs(report)
     if report.status is G100Status.SUBMITTED and failed:
@@ -964,7 +962,8 @@ def _g100_summary(report: G100Report, runs: Path) -> str:
         for violation in report.violations
     ]
     lines += [f"tracking: {_tracking_text(report.tracking)}", f"reports: {runs}"]
-    return "\n".join(lines)
+    # every assembled line, labels and root path included (each field is escaped on its own first)
+    return "\n".join(_safe_line(line) for line in "\n".join(lines).split("\n"))
 
 
 def _g100_leg_line(leg: G100Leg) -> str:
@@ -1292,7 +1291,8 @@ def _halt_streak_line(honesty: Honesty) -> str:
 
 
 def _fail(message: str, cause: BaseException) -> NoReturn:
-    typer.echo(f"error: {message}", err=True)
+    """Print ``error: <message>`` as one masked line (the whole line, its label included)."""
+    typer.echo(_safe_line(f"error: {message}"), err=True)
     raise typer.Exit(1) from cause
 
 

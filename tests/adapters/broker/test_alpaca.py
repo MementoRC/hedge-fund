@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import inspect
 import json
+import re
 import time
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -18,6 +19,7 @@ from hedge_fund.domain.execution import Account, OrderRequest, SubmitResult, Sub
 from hedge_fund.domain.ledger import OrderState, OrderStatus
 from hedge_fund.domain.orders import Holding, Order, OrderAction
 from hedge_fund.ports.broker import Broker, BrokerError, OrderDataError
+from hedge_fund.redaction import describe_cause
 
 KEY_ID = "test-key-id"
 SECRET = "test-secret"  # noqa: S105  # nosec B105 (fake test key)
@@ -659,13 +661,13 @@ def test_r12_a_malformed_position_error_never_quotes_a_credential_symbol(
         _holdings([entry])
 
     assert SECRET not in str(caught.value)
-    assert caught.value.__cause__ is None
+    assert SECRET not in describe_cause(caught.value.__cause__)
 
 
 def test_r12_a_duplicate_symbol_error_never_quotes_a_credential() -> None:
     entry = _position(symbol=f"X-{SECRET}")
 
-    with pytest.raises(BrokerError, match="duplicate symbol") as caught:
+    with pytest.raises(BrokerError, match="holds a credential") as caught:
         _holdings([entry, entry])
 
     assert SECRET not in str(caught.value)
@@ -1097,3 +1099,161 @@ def test_package_exports() -> None:
 
     assert broker.__all__ == ["AlpacaPaperBroker"]
     assert broker.AlpacaPaperBroker is AlpacaPaperBroker
+
+
+# --- round 13: the broker's own keys never leave through any error or reason -----------------
+
+
+def _keyed(
+    secret: str, get: FakeGet | None = None, post: FakePost | None = None
+) -> AlpacaPaperBroker:
+    return AlpacaPaperBroker(
+        KEY_ID,
+        secret,
+        get=get if get is not None else FakeGet(),
+        post=post if post is not None else FakePost(),
+        clock=FakeTime().clock,
+        sleep=FakeTime().sleep,
+    )
+
+
+def _strip_ansi(text: str) -> str:
+    return re.sub(r"\x1b\[[;?0-9]*[a-zA-Z]", "", text)
+
+
+def test_r13_a_403_message_echoing_a_header_value_is_masked() -> None:
+    post = FakePost(FakeResponse(403, {"message": f"bad key {SECRET}"}))
+
+    result = _broker(post=post).submit(REQUEST)
+
+    assert result.reason is not None
+    assert SECRET not in result.reason
+
+
+def test_r13_a_422_then_404_reason_echoing_a_header_value_is_masked() -> None:
+    post = FakePost(FakeResponse(422, {"message": f"bad key {SECRET}"}))
+    get = FakeGet(FakeResponse(404, {"message": "no such order"}))
+
+    result = _broker(get, post).submit(REQUEST)
+
+    assert result.status is SubmitStatus.REJECTED
+    assert result.reason is not None
+    assert SECRET not in result.reason
+
+
+def test_r13_a_well_formed_position_symbol_echoing_a_header_value_is_refused() -> None:
+    with pytest.raises(BrokerError, match="symbol holds a credential") as caught:
+        _holdings([_position(symbol=f"X-{SECRET}")])
+
+    assert SECRET not in str(caught.value)
+    assert SECRET not in repr(caught.value.__cause__)
+
+
+def test_r13_an_equity_equal_to_the_secret_is_never_quoted_or_chained() -> None:
+    get = FakeGet(FakeResponse(200, {"equity": SECRET}))
+
+    with pytest.raises(BrokerError) as caught:
+        _broker(get).account()
+
+    assert SECRET not in str(caught.value)
+    assert SECRET not in repr(caught.value.__cause__)
+    assert caught.value.__context__ is None
+
+
+@pytest.mark.parametrize("field", ["asset_class", "filled_qty"])
+def test_r13_a_lookup_field_equal_to_the_secret_is_never_quoted_or_chained(field: str) -> None:
+    get = FakeGet(FakeResponse(200, _order(**{field: SECRET})))
+
+    with pytest.raises(OrderDataError) as caught:
+        _broker(get).order_status(SCID)
+
+    assert SECRET not in str(caught.value)
+    assert SECRET not in repr(caught.value.__cause__)
+    assert caught.value.__context__ is None
+
+
+def test_r13_a_reason_that_click_would_strip_into_the_credential_is_masked() -> None:
+    post = FakePost(FakeResponse(403, {"message": "bad test-\x1b[0msecret here"}))
+
+    result = _broker(post=post).submit(REQUEST)
+
+    assert result.reason is not None
+    assert SECRET not in _strip_ansi(result.reason)
+
+
+def test_r13_a_reason_that_json_would_spell_into_the_credential_is_masked() -> None:
+    secret = "ab\\ncd"  # noqa: S105  # nosec B105 (fake key: a literal backslash and n)
+    post = FakePost(FakeResponse(403, {"message": "bad ab\ncd here"}))
+
+    result = _keyed(secret, post=post).submit(REQUEST)
+
+    assert result.reason is not None
+    assert secret not in json.dumps(result.reason)
+
+
+class _FalsyError(Exception):
+    def __bool__(self) -> bool:
+        return False
+
+
+def test_r13_a_cause_with_a_false_bool_is_still_checked() -> None:
+    outer = ValueError("clean")
+    outer.__cause__ = _FalsyError(f"quoted {SECRET}")
+
+    assert _broker()._safe_cause(outer) is None
+
+
+def test_r13_a_cause_whose_note_quotes_a_key_is_dropped() -> None:
+    outer = ValueError("clean")
+    outer.add_note(f"note {SECRET}")
+
+    assert _broker()._safe_cause(outer) is None
+
+
+def test_r13_a_clean_cause_is_kept() -> None:
+    outer = ValueError("clean")
+
+    assert _broker()._safe_cause(outer) is outer
+
+
+def test_r13_a_transport_error_leaves_neither_a_cause_nor_a_context() -> None:
+    leaky = requests.exceptions.InvalidHeader(f"bad value {SECRET}")
+
+    with pytest.raises(BrokerError) as caught:
+        _broker(FakeGet(leaky)).account()
+
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+
+
+def test_r13_a_credential_id_the_ascii_json_spells_is_refused() -> None:
+    secret = "\\u00e9x"  # noqa: S105  # nosec B105 (fake key: a literal backslash-u)
+    post = FakePost(FakeResponse(200, {"id": "ord-\u00e9x-1"}))
+
+    with pytest.raises(BrokerError, match="echoes a credential"):
+        _keyed(secret, post=post).submit(REQUEST)
+
+
+class _Unprintable(requests.RequestException):
+    def __str__(self) -> str:
+        raise ValueError(SECRET)
+
+
+class _UnprintableConnection(requests.ConnectionError):
+    def __str__(self) -> str:
+        raise ValueError(SECRET)
+
+
+def test_r13_a_transport_error_whose_str_raises_a_credential_is_masked() -> None:
+    with pytest.raises(BrokerError, match="GET /v2/account") as caught:
+        _broker(FakeGet(_Unprintable())).account()
+
+    assert SECRET not in str(caught.value)
+    assert SECRET not in repr(caught.value.__cause__)
+
+
+def test_r13_a_retried_transport_error_whose_str_raises_a_credential_is_masked() -> None:
+    with pytest.raises(BrokerError, match="gave up after 3 retries") as caught:
+        _broker(FakeGet(*[_UnprintableConnection()] * 4)).account()
+
+    assert SECRET not in str(caught.value)

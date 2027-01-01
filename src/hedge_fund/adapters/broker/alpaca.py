@@ -9,13 +9,14 @@ duplicate client_order_id.
 
 from __future__ import annotations
 
+import functools
 import math
 import os
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, cast
 
 import requests
 
@@ -23,7 +24,7 @@ from hedge_fund.domain.execution import Account, OrderRequest, SubmitResult, Sub
 from hedge_fund.domain.ledger import OrderState, OrderStatus
 from hedge_fund.domain.orders import Holding, OrderAction
 from hedge_fund.ports.broker import BrokerError, OrderDataError
-from hedge_fund.redaction import describe_cause, holds_secret, mask_secrets, written_form
+from hedge_fund.redaction import describe_cause, holds_secret, mask_secrets, safe_str
 
 BASE_URL = "https://paper-api.alpaca.markets"
 KEY_ID_ENV = "APCA_API_KEY_ID"
@@ -70,6 +71,21 @@ _PENDING_STATUSES = frozenset(
 HttpCall = Callable[..., Any]
 
 
+def _sealed[Method: Callable[..., Any]](method: Method) -> Method:
+    """Make a public method raise only errors with this broker's keys masked: whatever the
+    broker sent and a parser quoted (a field, a symbol, a chained ValueError) is scrubbed here."""
+
+    @functools.wraps(method)
+    def wrapper(self: AlpacaPaperBroker, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return method(self, *args, **kwargs)
+        except BrokerError as exc:
+            sealed = self._sealed_error(exc)
+        raise sealed  # outside the handler, so no __context__ keeps the original
+
+    return cast(Method, wrapper)
+
+
 class AlpacaPaperBroker:
     """Alpaca paper account: equity, signed holdings and market-on-open order submission.
 
@@ -102,6 +118,7 @@ class AlpacaPaperBroker:
         self._sleep = sleep if sleep is not None else time.sleep
         self._last_request: float | None = None
 
+    @_sealed
     def account(self) -> Account:
         """Account equity; the body must hold a string ``equity`` parsing to a finite float."""
         what = f"GET {ACCOUNT_PATH}"
@@ -121,6 +138,7 @@ class AlpacaPaperBroker:
             account_id=account_id if isinstance(account_id, str) and account_id else None,
         )
 
+    @_sealed
     def open_order_count(self) -> int:
         """How many orders are open (Alpaca's ``status=open``, up to 500); BrokerError when
         the body is not an array."""
@@ -134,6 +152,7 @@ class AlpacaPaperBroker:
             raise BrokerError(f"GET {ORDERS_PATH}: body is not an array")
         return len(body)
 
+    @_sealed
     def positions(self) -> tuple[Holding, ...]:
         """Signed whole-share holdings sorted by ticker, one per ticker, none with zero shares.
 
@@ -146,15 +165,11 @@ class AlpacaPaperBroker:
             raise BrokerError(f"GET {POSITIONS_PATH}: body is not an array")
         shares: dict[str, int] = {}
         for entry in body:
-            try:
-                ticker, signed = _position(entry)
-            except BrokerError as exc:
-                safe = self._scrub(str(exc))  # the symbol is quoted before it is checked
-                if safe == str(exc):
-                    raise
-                raise BrokerError(safe) from None
+            ticker, signed = _position(entry)
+            if self._holds_key(ticker):
+                raise BrokerError(f"GET {POSITIONS_PATH}: a position symbol holds a credential")
             if ticker in shares:
-                raise BrokerError(self._scrub(f"GET {POSITIONS_PATH}: duplicate symbol {ticker!r}"))
+                raise BrokerError(f"GET {POSITIONS_PATH}: duplicate symbol {ticker!r}")
             shares[ticker] = signed
         return tuple(
             Holding(ticker=ticker, shares=signed)
@@ -162,6 +177,7 @@ class AlpacaPaperBroker:
             if signed != 0
         )
 
+    @_sealed
     def submit(self, request: OrderRequest) -> SubmitResult:
         """Market order for the opening auction (``time_in_force=opg``).
 
@@ -193,11 +209,12 @@ class AlpacaPaperBroker:
             order_id = self._clean_id(_order_id(_json(response, what), what), what)
             return _result(request, SubmitStatus.ACCEPTED, broker_order_id=order_id)
         if status == 403:
-            return _result(request, SubmitStatus.REJECTED, reason=_reason(response))
+            return _result(request, SubmitStatus.REJECTED, reason=self._scrub(_reason(response)))
         if status == 422:
-            return self._resolve_422(request, _reason(response))
+            return self._resolve_422(request, self._scrub(_reason(response)))
         raise BrokerError(f"{what}: HTTP {status}")
 
+    @_sealed
     def order_status(self, client_order_id: str) -> OrderStatus:
         """The order with ``client_order_id``, read-only.
 
@@ -270,26 +287,28 @@ class AlpacaPaperBroker:
     def _holds_key(self, text: str) -> bool:
         """Whether ``text`` holds a key this broker sends, raw, escaped, or as the report writes it."""
         keys = self._headers.values()
-        return (
-            any(key in text for key in keys)
-            or holds_secret(text, keys)
-            or holds_secret(written_form(text), keys)
-        )
+        return any(key in text for key in keys) or holds_secret(text, keys)
 
     def _scrub(self, message: str) -> str:
         """``message`` with this broker's own keys masked (no env is read)."""
         return mask_secrets(message, self._headers.values())
 
     def _safe_cause(self, cause: BaseException | None) -> BaseException | None:
-        """``cause`` unless it, or anything it chains to, quotes a key."""
+        """``cause`` unless it, its notes, or anything it chains to quotes a key."""
         seen: set[int] = set()
         link = cause
         while link is not None and id(link) not in seen:  # a chain may loop back on itself
             seen.add(id(link))
             if self._holds_key(describe_cause(link)):
                 return None
-            link = link.__cause__ or link.__context__
+            link = link.__cause__ if link.__cause__ is not None else link.__context__
         return cause
+
+    def _sealed_error(self, exc: BrokerError) -> BrokerError:
+        """A fresh ``exc`` of the same type: message masked, cause kept only if it is safe."""
+        sealed = type(exc)(self._scrub(safe_str(exc)))
+        sealed.__cause__ = self._safe_cause(exc.__cause__)
+        return sealed
 
     def _get_json(self, path: str) -> Any:
         """Parsed body of a GET that must answer 200."""
@@ -323,13 +342,18 @@ class AlpacaPaperBroker:
             if attempt:
                 self._sleep(BACKOFF_SECONDS * 2 ** (attempt - 1))
             self._throttle()
+            fatal: requests.RequestException | None = None
             try:
                 response = send()
             except (requests.Timeout, requests.ConnectionError) as exc:
-                failure, cause = f"{type(exc).__name__}: {exc}", exc
+                failure, cause = describe_cause(exc), exc
                 continue
             except requests.RequestException as exc:
-                raise BrokerError(self._scrub(f"{what}: {exc}")) from self._safe_cause(exc)
+                fatal = exc
+            if fatal is not None:  # raised outside the handler: no __context__ keeps the error
+                raise BrokerError(self._scrub(f"{what}: {safe_str(fatal)}")) from self._safe_cause(
+                    fatal
+                )
             status = response.status_code
             if status == 429 or status >= 500:
                 failure, cause = f"HTTP {status}", None

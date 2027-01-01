@@ -17,6 +17,7 @@ from hedge_fund.domain.execution import SubmitStatus
 from hedge_fund.domain.g100 import G100_TICKERS, Approval, G100Status
 from hedge_fund.domain.orders import OrderAction
 from hedge_fund.engine.ledger.g100_submitted import counts_as_submitted, g100_submitted_orders
+from hedge_fund.ports.broker import BrokerError
 from hedge_fund.ports.data import DataProviderError
 from hedge_fund.ports.etf_prices import EtfBars
 from hedge_fund.ports.lock import CycleLockedError
@@ -477,8 +478,8 @@ def test_r11_a_position_symbol_echoing_a_credential_is_refused_before_any_write(
     world.keys = G100Keys(key_id=KEY_ID, secret_key=secret, stock_key_id=STOCK_KEY_ID)
     world.alpaca.positions = {ticker: 3}
 
-    with pytest.raises(G100RefusedError) as refused:
-        world.run()
+    with pytest.raises(BrokerError, match="symbol holds a credential") as refused:
+        world.run()  # the broker refuses its own key first; the cycle checks every other value
 
     assert secret not in str(refused.value)
     assert not (world.root / "account").exists()
@@ -503,6 +504,18 @@ def test_r12_a_symbol_the_report_spells_with_raw_non_ascii_and_an_escaped_surrog
 ) -> None:
     monkeypatch.setenv("G100_APCA_EXTRA_TOKEN", "\u00e9\\ud800x")  # literal backslash-u
     world.alpaca.positions = {"\u00e9\ud800x": 3}
+
+    with pytest.raises(G100RefusedError, match="configured credential"):
+        world.run()
+
+    assert not (world.root / "account").exists()
+
+
+def test_r13_a_symbol_the_ascii_json_spells_as_the_credential_is_refused_before_any_write(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_EXTRA_TOKEN", "\\u00e9x")  # literal backslash-u
+    world.alpaca.positions = {"\u00e9x": 3}
 
     with pytest.raises(G100RefusedError, match="configured credential"):
         world.run()

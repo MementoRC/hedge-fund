@@ -178,6 +178,7 @@ def test_a_rejected_sell_with_skipped_buys_counts_one_failed_leg(
 def test_a_failed_leg_reason_is_redacted_and_kept_on_one_line(
     world: G100World, keys: dict[str, str]
 ) -> None:
+    _broker_holds_the_env_keys(world, keys)
     world.alpaca.reject_sides = {"buy"}
     world.alpaca.reject_message = f"bad {keys['G100_APCA_API_KEY_ID']}\nsecond\tline\x1b[0m"
 
@@ -460,6 +461,7 @@ def test_a_save_error_cause_whose_str_raises_still_reports_the_save_error(
 def test_a_failed_leg_reason_is_redacted_on_the_save_error_path(
     world: G100World, monkeypatch: pytest.MonkeyPatch, keys: dict[str, str]
 ) -> None:
+    _broker_holds_the_env_keys(world, keys)
     world.alpaca.reject_sides = {"buy"}
     world.alpaca.reject_message = f"bad {keys['G100_APCA_API_SECRET_KEY']}\nsecond"
     monkeypatch.setattr(
@@ -774,6 +776,15 @@ def keys(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
     return _KEYS
 
 
+def _broker_holds_the_env_keys(world: G100World, keys: dict[str, str]) -> None:
+    """As in production: the broker sends the very G100 values the environment holds."""
+    world.keys = G100Keys(
+        key_id=keys["G100_APCA_API_KEY_ID"],
+        secret_key=keys["G100_APCA_API_SECRET_KEY"],
+        stock_key_id=keys["APCA_API_KEY_ID"],
+    )
+
+
 @pytest.mark.parametrize(
     "setup",
     [
@@ -936,6 +947,52 @@ def test_r12_a_client_order_id_holding_a_credential_is_masked_on_display(
     assert secret not in result.stdout
     assert sent.orders[0].request.client_order_id.endswith("buy-10")  # storage is unchanged
     assert secret in sent.orders[0].request.client_order_id
+
+
+def test_r13_the_error_prefix_is_masked_with_the_rest_of_the_line(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "error: RuntimeError: hidden"  # noqa: S105  # nosec B105 (fake test key)
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
+
+    def crash(deps: object, options: object) -> G100Report:
+        raise RuntimeError("hidden")
+
+    monkeypatch.setattr(cli, "run_g100_cycle", crash)
+
+    result = _at(world)
+
+    assert result.exit_code == 1
+    assert secret not in result.stderr
+
+
+def test_r13_a_summary_label_is_masked_with_the_rest_of_the_line(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "tracking: none"  # noqa: S105  # nosec B105 (fake test key)
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
+    monkeypatch.setattr(cli, "run_g100_cycle", lambda deps, options: g100_report())
+
+    result = _at(world)
+
+    assert secret not in result.stdout
+
+
+def test_r13_the_save_error_line_is_masked_with_its_label(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "error: the G100 report was not saved: OSError: disk"  # noqa: S105  # nosec B105
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
+
+    def unsaved(deps: object, options: object) -> G100Report:
+        raise cli.G100ReportSaveError(g100_report()) from OSError("disk")
+
+    monkeypatch.setattr(cli, "run_g100_cycle", unsaved)
+
+    result = _at(world)
+
+    assert result.exit_code == 1
+    assert secret not in result.stderr
 
 
 def test_build_g100_deps_wires_the_real_adapters(

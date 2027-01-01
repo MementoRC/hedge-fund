@@ -228,10 +228,23 @@ def test_r8_a_credential_written_with_its_quote_marks_is_not_in_the_saved_file(
     monkeypatch.setenv("G100_APCA_API_SECRET_KEY", '"quoted"')
     store = JsonG100ReportStore(tmp_path)
 
+    store.save(report(error='key "quoted" refused'))
+
+    [path] = (tmp_path / "runs").glob("*.json")
+    assert '\\"quoted\\"' not in path.read_text(encoding="utf-8")
+    assert '"quoted"' not in json.loads(path.read_text(encoding="utf-8"))["error"]
+
+
+def test_r13_the_json_delimiters_are_not_part_of_the_credential(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", '"quoted"')
+    store = JsonG100ReportStore(tmp_path)
+
     store.save(report(error="quoted"))
 
     [path] = (tmp_path / "runs").glob("*.json")
-    assert '"quoted"' not in path.read_text(encoding="utf-8")
+    assert json.loads(path.read_text(encoding="utf-8"))["error"] == "quoted"
 
 
 def test_r8_a_surrogate_escaped_credential_is_not_in_the_saved_file(

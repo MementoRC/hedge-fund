@@ -26,9 +26,11 @@ _BODY_BUILDERS: tuple[Callable[[str], str], ...] = (
     lambda s: json.dumps(s)[1:-1],
     lambda s: json.dumps(s, ensure_ascii=False)[1:-1],
     lambda s: repr(s.encode("utf-8", "surrogateescape"))[2:-1],
+    lambda s: written_form(s),
 )
 _MASKS = (MASK, "[redacted]", "***", "#")
 _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+_ANSI = re.compile(r"\x1b\[[;?0-9]*[a-zA-Z]")  # what Click strips from printed text
 
 
 def _quote_forms(body: str) -> set[str]:
@@ -41,7 +43,10 @@ def _escaped_variants(secret: str) -> set[str]:
     """Every form ``secret`` can take once repr()/ascii()/JSON/unicode-escape has been applied."""
     variants = {secret}
     for build in _BODY_BUILDERS:
-        variants |= _quote_forms(build(secret))  # env text: surrogateescape-clean, never raises
+        try:
+            variants |= _quote_forms(build(secret))
+        except UnicodeError:  # a form this text cannot take (a lone high surrogate): skip it
+            continue
     return variants
 
 
@@ -72,8 +77,9 @@ def _variants_of(values: Iterable[str]) -> list[str]:
 
 
 def holds_secret(text: str, secrets: Iterable[str]) -> bool:
-    """Whether ``text`` holds one of the explicit ``secrets``, raw or escaped. No env is read."""
-    return _holds_any(text, _variants_of(secrets))
+    """Whether ``text``, or a form of it that output, a report or a snapshot makes, holds one of
+    the explicit ``secrets``, raw or escaped. No env is read."""
+    return _leaks(text, _variants_of(secrets), ascii_json=True)
 
 
 @functools.lru_cache(maxsize=256)
@@ -169,6 +175,27 @@ def _holds_any(text: str, variants: list[str]) -> bool:
     return any(variant in text for variant in variants)
 
 
+def _views(text: str, *, ascii_json: bool) -> tuple[str, ...]:
+    """``text`` and every form downstream code makes of it: printed with its ANSI codes
+    stripped, written as UTF-8 JSON, and (for an id or a symbol that a snapshot or fill file
+    stores) as ASCII JSON; JSON's own quotes are not part of any view."""
+    views = (text, _ANSI.sub("", text), written_form(text))
+    return (*views, json.dumps(text)[1:-1]) if ascii_json else views
+
+
+def _leaks(text: str, variants: list[str], *, ascii_json: bool = False) -> bool:
+    """Whether ``text`` or any of its views holds a variant."""
+    return any(_holds_any(view, variants) for view in _views(text, ascii_json=ascii_json))
+
+
+def _safe_text(text: str, variants: list[str]) -> str:
+    """``text``, or the first fallback mask (else ``""``) when a view of ``text`` holds a variant."""
+    return next(
+        (candidate for candidate in (text, *_MASKS) if not _leaks(candidate, variants)),
+        "",
+    )
+
+
 def _redact(plain: str, variants: list[str]) -> str:
     for mask in _MASKS:
         out = _masked_with(plain, variants, mask)
@@ -192,19 +219,15 @@ def json_safe(text: str, names: Iterable[str] | None = None) -> str:
     """``text`` redacted, or wholly masked if its JSON string still holds a credential.
 
     Redaction runs on the raw text (a lone surrogate may be part of a credential), then lone
-    surrogates are spelled out so the text encodes as UTF-8. The string is checked as the
-    report writer emits it, ``json.dumps(..., ensure_ascii=False)`` with its quotes, once per
-    candidate: JSON escaping can rebuild a credential from text that held none, so the masks
-    are tried in turn and the empty string is the last resort.
+    surrogates are spelled out so the text encodes as UTF-8. The string is checked as written
+    (UTF-8 and ASCII JSON, ANSI-stripped too), without JSON's own quotes, once per candidate:
+    escaping can rebuild a credential from text that held none, so the masks are tried in turn
+    and the empty string is the last resort.
     """
     variants = _secret_variants(names)
     plain = _redact(str.__str__(text), variants)
     plain = plain.encode("utf-8", "backslashreplace").decode("utf-8")
-    return next(
-        candidate
-        for candidate in (plain, *_MASKS, "")
-        if not _holds_any(json.dumps(candidate, ensure_ascii=False), variants)
-    )
+    return _safe_text(plain, variants)
 
 
 def one_line(text: str) -> str:
@@ -238,13 +261,14 @@ def written_form(text: str) -> str:
 
 def spells_credential(text: str, extra: Iterable[str] = ()) -> bool:
     """Whether ``text``, raw or as the report writes it, holds a ``G100_APCA_*`` value or an ``extra``."""
-    variants = sorted({*_secret_variants(), *_variants_of(extra)})
-    return _holds_any(text, variants) or _holds_any(written_form(text), variants)
+    return _leaks(text, sorted({*_secret_variants(), *_variants_of(extra)}), ascii_json=True)
 
 
 def mask_secrets(text: str, secrets: Iterable[str]) -> str:
-    """``text`` with the explicit ``secrets``, raw or escaped, masked. No env is read."""
-    return _redact(str.__str__(text), _variants_of(secrets))
+    """``text`` with the explicit ``secrets``, raw or escaped, masked; wholly masked when output
+    or JSON would rebuild one from it. No env is read, and it never raises."""
+    variants = _variants_of(secrets)
+    return _safe_text(_redact(str.__str__(text), variants), variants)
 
 
 def builds_credential(raw: str, written: str, names: Iterable[str] | None = None) -> bool:
@@ -260,11 +284,22 @@ def builds_credential(raw: str, written: str, names: Iterable[str] | None = None
     )
 
 
+def safe_str(exc: BaseException | None) -> str:
+    """``str(exc)`` as an exact ``str``; a hostile ``__str__`` yields ``<unprintable>``."""
+    try:
+        return str.__str__(str(exc))
+    except KeyboardInterrupt:
+        raise
+    except BaseException:  # noqa: BLE001  # a __str__ may raise even SystemExit
+        return "<unprintable>"
+
+
 def describe_cause(exc: BaseException | None) -> str:
-    """``Type: str(exc)`` as an exact ``str``; a hostile ``__str__`` yields ``<unprintable>``."""
+    """``Type: str(exc)`` and its notes, as an exact ``str``; a hostile one is ``<unprintable>``."""
     try:
         name = str.__str__(type(exc).__name__)
-        return f"{name}: {str.__str__(str(exc))}"
+        notes = "".join(f"\n{str.__str__(str(note))}" for note in getattr(exc, "__notes__", ()))
+        return f"{name}: {str.__str__(str(exc))}{notes}"
     except KeyboardInterrupt:
         raise
     except BaseException:  # noqa: BLE001  # a __str__ may raise even SystemExit

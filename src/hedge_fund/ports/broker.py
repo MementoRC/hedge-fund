@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Protocol
 
 from hedge_fund.domain.execution import Account, OrderRequest, SubmitResult
@@ -34,6 +35,12 @@ class Broker(Protocol):
 
     def open_order_count(self) -> int:
         """How many orders are open at the broker (any client_order_id), however old."""
+
+    def order_ids_since(self, since: datetime) -> tuple[str, ...]:
+        """The client_order_id of every order, of any status, submitted after ``since``.
+
+        The broker is the one record shared by every root that uses the account.
+        """
 
     def positions(self) -> tuple[Holding, ...]:
         """Signed whole shares (+ long, - short), sorted by ticker, one entry per ticker.

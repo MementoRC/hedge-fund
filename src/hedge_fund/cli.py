@@ -146,8 +146,8 @@ from hedge_fund.ports.etf_prices import EtfBarsProvider
 from hedge_fund.ports.fundamentals import FundamentalsProviderError
 from hedge_fund.ports.lock import CycleLockedError
 from hedge_fund.redaction import describe_cause as _describe_cause
-from hedge_fund.redaction import redacted as _redacted
 from hedge_fund.redaction import safe_line as _safe_line
+from hedge_fund.redaction import safe_lines
 from hedge_fund.services.attribute import AttributeDeps, AttributionSaveError, run_attribute
 from hedge_fund.services.backtest import BacktestDeps, BacktestError, run_backtest
 from hedge_fund.services.backtest_coverage import store_coverage
@@ -910,8 +910,10 @@ def g100_cycle(
         _fail(f"cannot inspect --root {root}: {type(exc).__name__}: {exc}", exc)
     if is_stock_root:
         typer.echo(
-            f"error: --root {root} is the stock cycle's root or holds its reports; "
-            "use a separate G100 root",
+            _safe_line(
+                f"error: --root {root} is the stock cycle's root or holds its reports; "
+                "use a separate G100 root"
+            ),
             err=True,
         )
         raise typer.Exit(1)
@@ -926,20 +928,17 @@ def g100_cycle(
         report = run_g100_cycle(build_g100_deps(root), options)
     except G100ReportSaveError as exc:
         typer.echo(_g100_summary(exc.report, runs))
-        # Redact the raw text first; repr() would escape a credential out of its own match.
-        cause = _safe_line(_describe_cause(exc.__cause__))
-        typer.echo(f"error: the G100 report was not saved: {cause}", err=True)
-        raise typer.Exit(1) from exc
+        _fail(f"the G100 report was not saved: {_describe_cause(exc.__cause__)}", exc)
     except G100RefusedError as exc:
         _fail(f"{exc} [{exc.status.value}]; the report is under {runs}", exc)
     except KeyboardInterrupt as exc:
         _fail(f"interrupted; the partial report is under {runs}", exc)
     except Exception as exc:
-        _fail(_redacted(f"{type(exc).__name__}: {exc}; the partial report is under {runs}"), exc)
+        _fail(f"{type(exc).__name__}: {exc}; the partial report is under {runs}", exc)
     typer.echo(_g100_summary(report, runs))
     failed = _g100_failed_legs(report)
     if report.status is G100Status.SUBMITTED and failed:
-        typer.echo(f"g100: {failed} order(s) failed; see report", err=True)
+        typer.echo(_safe_line(f"g100: {failed} order(s) failed; see report"), err=True)
         raise typer.Exit(G100_FAILED_LEGS_EXIT)
     raise typer.Exit(_G100_EXIT.get(report.status, 1))
 
@@ -959,15 +958,19 @@ def _g100_summary(report: G100Report, runs: Path) -> str:
     if report.planned_orders is not None:
         lines.append(plan_summary(report.planned_orders, report.pre_trade_equity or 0.0).rstrip())
     lines += [_g100_leg_line(leg) for leg in report.orders]
-    lines += [f"  veto {violation.check}: {violation.detail}" for violation in report.violations]
+    lines += [
+        _safe_line(f"  veto {violation.check}: {violation.detail}")
+        for violation in report.violations
+    ]
     lines += [f"tracking: {_tracking_text(report.tracking)}", f"reports: {runs}"]
-    return "\n".join(lines)
+    # the whole text, labels and root path included, is masked before it is split into lines
+    return safe_lines("\n".join(lines))
 
 
 def _g100_leg_line(leg: G100Leg) -> str:
     status = "not sent" if leg.status is None else leg.status.value
-    reason = f": {_safe_line(leg.reason)}" if leg.status in _FAILED_LEGS and leg.reason else ""
-    return f"  {leg.request.client_order_id}: {status}{reason}"
+    reason = f": {leg.reason}" if leg.status in _FAILED_LEGS and leg.reason else ""
+    return _safe_line(f"  {leg.request.client_order_id}: {status}{reason}")
 
 
 def _tracking_text(tracking: G100Tracking | TrackingExcluded | None) -> str:
@@ -978,7 +981,7 @@ def _tracking_text(tracking: G100Tracking | TrackingExcluded | None) -> str:
             f"({tracking.tracking_diff:+.2%}), tracking error {error}, "
             f"cash {tracking.residual_cash_weight:.2%}"
         )
-    return "none" if tracking is None else f"excluded ({tracking.reason})"
+    return "none" if tracking is None else f"excluded ({_safe_line(tracking.reason)})"
 
 
 def _project_root() -> Path:
@@ -1289,7 +1292,8 @@ def _halt_streak_line(honesty: Honesty) -> str:
 
 
 def _fail(message: str, cause: BaseException) -> NoReturn:
-    typer.echo(f"error: {message}", err=True)
+    """Print ``error: <message>`` as one masked line (the whole line, its label included)."""
+    typer.echo(_safe_line(f"error: {message}"), err=True)
     raise typer.Exit(1) from cause
 
 

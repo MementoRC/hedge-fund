@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import dataclasses
 import inspect
+import json
+import re
 import time
 from datetime import UTC, datetime
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -17,6 +20,7 @@ from hedge_fund.domain.execution import Account, OrderRequest, SubmitResult, Sub
 from hedge_fund.domain.ledger import OrderState, OrderStatus
 from hedge_fund.domain.orders import Holding, Order, OrderAction
 from hedge_fund.ports.broker import Broker, BrokerError, OrderDataError
+from hedge_fund.redaction import describe_cause
 
 KEY_ID = "test-key-id"
 SECRET = "test-secret"  # noqa: S105  # nosec B105 (fake test key)
@@ -271,7 +275,7 @@ def test_gives_up_after_three_retries_on_transport_error(error: Exception) -> No
     get = FakeGet(*[error] * 4)
     with pytest.raises(BrokerError, match="gave up after 3 retries") as info:
         _broker(get).account()
-    assert info.value.__cause__ is error
+    assert info.value.__cause__ is None  # a Requests error carries its request: never chained
     assert len(get.calls) == 4
 
 
@@ -280,7 +284,7 @@ def test_other_request_errors_fail_without_retry() -> None:
     get = FakeGet(boom)
     with pytest.raises(BrokerError, match="GET /v2/account") as info:
         _broker(get).account()
-    assert info.value.__cause__ is boom
+    assert info.value.__cause__ is None  # a Requests error carries its request: never chained
     assert len(get.calls) == 1
 
 
@@ -504,19 +508,13 @@ def test_accepted_without_an_order_id_raises(payload: Any) -> None:
         _broker(post=FakePost(FakeResponse(200, payload))).submit(REQUEST)
 
 
-@pytest.mark.parametrize("source", ["constructor-secret", "env-credential"])
-def test_r8_an_accepted_order_id_echoing_a_credential_is_refused(
-    monkeypatch: pytest.MonkeyPatch, source: str
-) -> None:
-    echoed = SECRET if source == "constructor-secret" else "env-credential-77"
-    if source == "env-credential":
-        monkeypatch.setenv("G100_APCA_API_SECRET_KEY", echoed)
-    post = FakePost(FakeResponse(200, {"id": f"ord-{echoed}-1"}))
+def test_r8_an_accepted_order_id_echoing_a_credential_is_refused() -> None:
+    post = FakePost(FakeResponse(200, {"id": f"ord-{SECRET}-1"}))
 
     with pytest.raises(BrokerError, match="POST /v2/orders") as caught:
         _broker(post=post).submit(REQUEST)
 
-    assert echoed not in str(caught.value)
+    assert SECRET not in str(caught.value)
 
 
 def test_r8_a_duplicate_order_id_echoing_a_credential_is_refused() -> None:
@@ -527,6 +525,173 @@ def test_r8_a_duplicate_order_id_echoing_a_credential_is_refused() -> None:
         _broker(get, post).submit(REQUEST)
 
     assert SECRET not in str(caught.value)
+
+
+def test_r9_a_stock_broker_accepts_an_id_holding_an_unrelated_g100_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "g100-unrelated-77")
+    post = FakePost(FakeResponse(200, {"id": "ord-g100-unrelated-77-1"}))
+
+    result = _broker(post=post).submit(REQUEST)
+
+    assert result == _result(SubmitStatus.ACCEPTED, broker_order_id="ord-g100-unrelated-77-1")
+
+
+@pytest.mark.parametrize("dead", ["canceled", "expired", "rejected"])
+def test_r9_a_dead_duplicate_with_nothing_filled_is_rejected_whatever_its_id(dead: str) -> None:
+    get = FakeGet(FakeResponse(200, _existing(id=f"ord-{SECRET}-1", status=dead, filled_qty="0")))
+    post = FakePost(FakeResponse(422, NOT_UNIQUE))
+
+    result = _broker(get, post).submit(REQUEST)
+
+    assert result == _result(SubmitStatus.REJECTED, reason=f"existing order {dead}")
+
+
+def test_r9_a_status_lookup_whose_id_echoes_a_credential_is_refused() -> None:
+    get = FakeGet(FakeResponse(200, _order(id=f"ord-{SECRET}-1")))
+
+    with pytest.raises(BrokerError, match="echoes a credential") as caught:
+        _broker(get).order_status(SCID)
+
+    assert SECRET not in str(caught.value)
+
+
+def test_r9_a_status_lookup_whose_id_echoes_the_broker_secret_is_refused() -> None:
+    get = FakeGet(FakeResponse(200, _order(id=f"ord-{SECRET}-2")))
+
+    with pytest.raises(BrokerError, match="echoes a credential") as caught:
+        _broker(get).order_status(SCID)
+
+    assert SECRET not in str(caught.value)
+
+
+def test_r9_a_stock_status_lookup_accepts_an_id_holding_an_unrelated_g100_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "env-credential-77")
+    get = FakeGet(FakeResponse(200, _order(id="ord-env-credential-77-1")))
+
+    found = _broker(get).order_status(SCID)
+
+    assert found.broker_order_id == "ord-env-credential-77-1"
+
+
+_ODD_SECRET = "s\u00e9cret'\"\\key\n"  # noqa: S105  # nosec B105 (fake test key)
+
+
+def _odd_broker(get: FakeGet | None = None, post: FakePost | None = None) -> AlpacaPaperBroker:
+    return AlpacaPaperBroker(
+        KEY_ID,
+        _ODD_SECRET,
+        get=get if get is not None else FakeGet(),
+        post=post if post is not None else FakePost(),
+        clock=FakeTime().clock,
+        sleep=FakeTime().sleep,
+    )
+
+
+@pytest.mark.parametrize(
+    "echo",
+    [
+        repr(_ODD_SECRET)[1:-1],
+        json.dumps(_ODD_SECRET)[1:-1],
+        ascii(_ODD_SECRET)[1:-1],
+    ],
+    ids=["repr", "json", "ascii"],
+)
+def test_r10_an_id_echoing_an_escaped_form_of_the_broker_secret_is_refused(echo: str) -> None:
+    post = FakePost(FakeResponse(200, {"id": f"ord-{echo}-1"}))
+
+    with pytest.raises(BrokerError, match="echoes a credential"):
+        _odd_broker(post=post).submit(REQUEST)
+
+
+def test_r10_a_status_lookup_id_echoing_a_credential_is_order_data_not_a_broker_failure() -> None:
+    get = FakeGet(FakeResponse(200, _order(id=f"ord-{SECRET}-2")))
+
+    with pytest.raises(OrderDataError, match="echoes a credential") as caught:
+        _broker(get).order_status(SCID)
+
+    assert SECRET not in str(caught.value)
+
+
+def test_r11_a_status_id_the_json_writer_would_escape_into_a_credential_is_refused() -> None:
+    secret = "ab\\ncd"  # noqa: S105  # nosec B105 (fake key: a literal backslash and n)
+    get = FakeGet(FakeResponse(200, _order(id="ord-ab\ncd-3")))
+    broker = AlpacaPaperBroker(
+        KEY_ID,
+        secret,
+        get=get,
+        post=FakePost(),
+        clock=FakeTime().clock,
+        sleep=FakeTime().sleep,
+    )
+
+    with pytest.raises(OrderDataError, match="echoes a credential"):
+        broker.order_status(SCID)
+
+
+def test_r12_an_id_the_report_spells_with_non_ascii_and_an_escaped_surrogate_is_refused() -> None:
+    secret = "\u00e9\\ud800x"  # noqa: S105  # nosec B105 (fake key: a literal backslash-u)
+    post = FakePost(FakeResponse(200, {"id": "ord-\u00e9\ud800x-1"}))
+    broker = AlpacaPaperBroker(
+        KEY_ID,
+        secret,
+        get=FakeGet(),
+        post=post,
+        clock=FakeTime().clock,
+        sleep=FakeTime().sleep,
+    )
+
+    with pytest.raises(BrokerError, match="echoes a credential"):
+        broker.submit(REQUEST)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"qty": "abc"}, {"side": "sideways"}, {"asset_class": "crypto"}],
+    ids=["qty", "side", "asset-class"],
+)
+def test_r12_a_malformed_position_error_never_quotes_a_credential_symbol(
+    overrides: dict[str, str],
+) -> None:
+    entry = _position(symbol=f"X-{SECRET}", **overrides)
+
+    with pytest.raises(BrokerError) as caught:
+        _holdings([entry])
+
+    assert SECRET not in str(caught.value)
+    assert SECRET not in describe_cause(caught.value.__cause__)
+
+
+def test_r12_a_duplicate_symbol_error_never_quotes_a_credential() -> None:
+    entry = _position(symbol=f"X-{SECRET}")
+
+    with pytest.raises(BrokerError, match="holds a credential") as caught:
+        _holdings([entry, entry])
+
+    assert SECRET not in str(caught.value)
+
+
+def test_r12_a_transport_error_quoting_a_header_value_is_masked_and_not_chained() -> None:
+    leaky = requests.exceptions.InvalidHeader(f"bad value {SECRET}")
+
+    with pytest.raises(BrokerError, match="GET /v2/account") as caught:
+        _broker(FakeGet(leaky)).account()
+
+    assert SECRET not in str(caught.value)
+    assert caught.value.__cause__ is None
+
+
+def test_r12_a_retried_transport_error_quoting_a_header_value_is_masked_and_not_chained() -> None:
+    leaky = requests.ConnectionError(f"refused for {KEY_ID}")
+
+    with pytest.raises(BrokerError, match="gave up after 3 retries") as caught:
+        _broker(FakeGet(*[leaky] * 4)).account()
+
+    assert KEY_ID not in str(caught.value)
+    assert caught.value.__cause__ is None
 
 
 def test_403_is_rejected_with_the_broker_message() -> None:
@@ -558,7 +723,7 @@ def test_422_with_a_live_or_filled_order_is_duplicate(status: str) -> None:
 
 @pytest.mark.parametrize("status", ["canceled", "expired", "rejected"])
 def test_422_with_a_dead_order_is_rejected(status: str) -> None:
-    get = FakeGet(FakeResponse(200, _existing(status=status)))
+    get = FakeGet(FakeResponse(200, _existing(status=status, filled_qty="0")))
     post = FakePost(FakeResponse(422, NOT_UNIQUE))
     assert _broker(get, post).submit(REQUEST) == _result(
         SubmitStatus.REJECTED, reason=f"existing order {status}"
@@ -935,3 +1100,397 @@ def test_package_exports() -> None:
 
     assert broker.__all__ == ["AlpacaPaperBroker"]
     assert broker.AlpacaPaperBroker is AlpacaPaperBroker
+
+
+# --- round 13: the broker's own keys never leave through any error or reason -----------------
+
+
+def _keyed(
+    secret: str, get: FakeGet | None = None, post: FakePost | None = None
+) -> AlpacaPaperBroker:
+    return AlpacaPaperBroker(
+        KEY_ID,
+        secret,
+        get=get if get is not None else FakeGet(),
+        post=post if post is not None else FakePost(),
+        clock=FakeTime().clock,
+        sleep=FakeTime().sleep,
+    )
+
+
+def _strip_ansi(text: str) -> str:
+    return re.sub(r"\x1b\[[;?0-9]*[a-zA-Z]", "", text)
+
+
+def test_r13_a_403_message_echoing_a_header_value_is_masked() -> None:
+    post = FakePost(FakeResponse(403, {"message": f"bad key {SECRET}"}))
+
+    result = _broker(post=post).submit(REQUEST)
+
+    assert result.reason is not None
+    assert SECRET not in result.reason
+
+
+def test_r13_a_422_then_404_reason_echoing_a_header_value_is_masked() -> None:
+    post = FakePost(FakeResponse(422, {"message": f"bad key {SECRET}"}))
+    get = FakeGet(FakeResponse(404, {"message": "no such order"}))
+
+    result = _broker(get, post).submit(REQUEST)
+
+    assert result.status is SubmitStatus.REJECTED
+    assert result.reason is not None
+    assert SECRET not in result.reason
+
+
+def test_r13_a_well_formed_position_symbol_echoing_a_header_value_is_refused() -> None:
+    with pytest.raises(BrokerError, match="symbol holds a credential") as caught:
+        _holdings([_position(symbol=f"X-{SECRET}")])
+
+    assert SECRET not in str(caught.value)
+    assert SECRET not in repr(caught.value.__cause__)
+
+
+def test_r13_an_equity_equal_to_the_secret_is_never_quoted_or_chained() -> None:
+    get = FakeGet(FakeResponse(200, {"equity": SECRET}))
+
+    with pytest.raises(BrokerError) as caught:
+        _broker(get).account()
+
+    assert SECRET not in str(caught.value)
+    assert SECRET not in repr(caught.value.__cause__)
+    assert caught.value.__context__ is None
+
+
+@pytest.mark.parametrize("field", ["asset_class", "filled_qty"])
+def test_r13_a_lookup_field_equal_to_the_secret_is_never_quoted_or_chained(field: str) -> None:
+    get = FakeGet(FakeResponse(200, _order(**{field: SECRET})))
+
+    with pytest.raises(OrderDataError) as caught:
+        _broker(get).order_status(SCID)
+
+    assert SECRET not in str(caught.value)
+    assert SECRET not in repr(caught.value.__cause__)
+    assert caught.value.__context__ is None
+
+
+def test_r13_a_reason_that_click_would_strip_into_the_credential_is_masked() -> None:
+    post = FakePost(FakeResponse(403, {"message": "bad test-\x1b[0msecret here"}))
+
+    result = _broker(post=post).submit(REQUEST)
+
+    assert result.reason is not None
+    assert SECRET not in _strip_ansi(result.reason)
+
+
+def test_r13_a_reason_that_json_would_spell_into_the_credential_is_masked() -> None:
+    secret = "ab\\ncd"  # noqa: S105  # nosec B105 (fake key: a literal backslash and n)
+    post = FakePost(FakeResponse(403, {"message": "bad ab\ncd here"}))
+
+    result = _keyed(secret, post=post).submit(REQUEST)
+
+    assert result.reason is not None
+    assert secret not in json.dumps(result.reason)
+
+
+class _FalsyError(Exception):
+    def __bool__(self) -> bool:
+        return False
+
+
+def test_r13_a_cause_with_a_false_bool_is_still_checked() -> None:
+    outer = ValueError("clean")
+    outer.__cause__ = _FalsyError(f"quoted {SECRET}")
+
+    assert _broker()._safe_cause(outer) is None
+
+
+def test_r13_a_cause_whose_note_quotes_a_key_is_dropped() -> None:
+    outer = ValueError("clean")
+    outer.add_note(f"note {SECRET}")
+
+    assert _broker()._safe_cause(outer) is None
+
+
+def test_r13_a_clean_cause_is_kept() -> None:
+    outer = ValueError("clean")
+
+    assert _broker()._safe_cause(outer) is outer
+
+
+def test_r13_a_transport_error_leaves_neither_a_cause_nor_a_context() -> None:
+    leaky = requests.exceptions.InvalidHeader(f"bad value {SECRET}")
+
+    with pytest.raises(BrokerError) as caught:
+        _broker(FakeGet(leaky)).account()
+
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+
+
+def test_r13_a_credential_id_the_ascii_json_spells_is_refused() -> None:
+    secret = "\\u00e9x"  # noqa: S105  # nosec B105 (fake key: a literal backslash-u)
+    post = FakePost(FakeResponse(200, {"id": "ord-\u00e9x-1"}))
+
+    with pytest.raises(BrokerError, match="echoes a credential"):
+        _keyed(secret, post=post).submit(REQUEST)
+
+
+class _Unprintable(requests.RequestException):
+    def __str__(self) -> str:
+        raise ValueError(SECRET)
+
+
+class _UnprintableConnection(requests.ConnectionError):
+    def __str__(self) -> str:
+        raise ValueError(SECRET)
+
+
+def test_r13_a_transport_error_whose_str_raises_a_credential_is_masked() -> None:
+    with pytest.raises(BrokerError, match="GET /v2/account") as caught:
+        _broker(FakeGet(_Unprintable())).account()
+
+    assert SECRET not in str(caught.value)
+    assert SECRET not in repr(caught.value.__cause__)
+
+
+def test_r13_a_retried_transport_error_whose_str_raises_a_credential_is_masked() -> None:
+    with pytest.raises(BrokerError, match="gave up after 3 retries") as caught:
+        _broker(FakeGet(*[_UnprintableConnection()] * 4)).account()
+
+    assert SECRET not in str(caught.value)
+
+
+# --- round 14: the mechanism at the broker boundary ---------------------------------------------
+
+
+@pytest.mark.parametrize("field", ["symbol", "side", "status"])
+def test_r14_a_lookup_symbol_side_or_status_echoing_a_key_is_refused(field: str) -> None:
+    get = FakeGet(FakeResponse(200, _order(**{field: SECRET})))
+
+    with pytest.raises(OrderDataError, match="echoes a credential") as caught:
+        _broker(get).order_status(SCID)
+
+    assert SECRET not in str(caught.value)
+
+
+def test_r14_a_retried_requests_cause_is_dropped_whole() -> None:
+    sent = SimpleNamespace(headers=HEADERS)
+    error = requests.ConnectionError("down", request=sent)
+
+    with pytest.raises(BrokerError) as caught:
+        _broker(FakeGet(*[error] * 4)).account()
+
+    assert caught.value.__cause__ is None
+
+
+def test_r14_a_fatal_requests_error_with_request_headers_is_dropped_whole() -> None:
+    error = requests.exceptions.InvalidURL("bad", request=SimpleNamespace(headers=HEADERS))
+
+    with pytest.raises(BrokerError) as caught:
+        _broker(FakeGet(error)).account()
+
+    assert caught.value.__cause__ is None
+
+
+def test_r14_a_requests_error_deeper_in_a_chain_drops_the_cause() -> None:
+    outer = ValueError("clean")
+    outer.__cause__ = requests.ConnectionError("down")
+
+    assert _broker()._safe_cause(outer) is None
+
+
+def test_r14_a_position_symbol_that_normalises_into_a_key_is_refused() -> None:
+    get = FakeGet(FakeResponse(200, [_position(symbol="demo.key")]))
+
+    with pytest.raises(BrokerError, match="symbol holds a credential") as caught:
+        _keyed("DEMO-KEY", get).positions()
+
+    assert "DEMO" not in str(caught.value)
+
+
+def test_r14_a_one_letter_key_does_not_refuse_an_ordinary_symbol() -> None:
+    get = FakeGet(FakeResponse(200, [_position(symbol="AAPL")]))
+
+    assert _keyed("A", get).positions() == (Holding(ticker="AAPL", shares=10),)
+
+
+def test_r14_a_reason_the_ascii_json_spells_into_a_key_is_masked() -> None:
+    secret = "\\u00e9x"  # noqa: S105  # nosec B105 (fake key: a literal backslash-u)
+    post = FakePost(FakeResponse(403, {"message": "bad \u00e9x here"}))
+
+    result = _keyed(secret, post=post).submit(REQUEST)
+
+    assert result.reason is not None
+    assert secret not in json.dumps(result.reason)
+
+
+def test_r14_an_account_id_echoing_a_key_is_refused() -> None:
+    get = FakeGet(FakeResponse(200, {"equity": "1.0", "id": SECRET}))
+
+    with pytest.raises(BrokerError, match="echoes a credential") as caught:
+        _broker(get).account()
+
+    assert SECRET not in str(caught.value)
+
+
+def test_r14_an_existing_order_reason_is_masked() -> None:
+    secret = "existing order canceled"  # noqa: S105  # nosec B105 (fake test key)
+    post = FakePost(FakeResponse(422, NOT_UNIQUE))
+    get = FakeGet(FakeResponse(200, _existing(status="canceled", filled_qty="0")))
+
+    result = _keyed(secret, get, post).submit(REQUEST)
+
+    assert result.status is SubmitStatus.REJECTED
+    assert result.reason is not None
+    assert secret not in result.reason
+
+
+def test_r14_a_header_that_latin_1_cannot_encode_is_refused_before_any_send() -> None:
+    secret = "caf\u20ac-secret"  # noqa: S105  # nosec B105 (fake key)
+    get = FakeGet(FakeResponse(200, EQUITY))
+
+    with pytest.raises(BrokerError) as caught:
+        _keyed(secret, get).account()
+
+    assert secret not in str(caught.value)
+    assert get.calls == []
+
+
+class _BadJsonError(ValueError):
+    def __str__(self) -> str:
+        raise ValueError(SECRET)
+
+
+def test_r14_a_json_error_whose_str_raises_never_escapes_account() -> None:
+    with pytest.raises(BrokerError, match="invalid JSON") as caught:
+        _broker(FakeGet(FakeResponse(200, _BadJsonError()))).account()
+
+    assert SECRET not in str(caught.value)
+
+
+def test_r14_a_json_error_whose_str_raises_never_escapes_order_status() -> None:
+    with pytest.raises(OrderDataError, match="invalid JSON") as caught:
+        _broker(FakeGet(FakeResponse(200, _BadJsonError()))).order_status(SCID)
+
+    assert SECRET not in str(caught.value)
+
+
+class _CustomError(BrokerError):
+    def __init__(self, first: str, second: str) -> None:
+        super().__init__(f"{first} {second}")
+
+
+def test_r14_a_broker_error_subclass_with_a_custom_constructor_is_rebuilt_safely(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def boom(path: str) -> Any:
+        raise _CustomError("a", SECRET)
+
+    broker = _broker()
+    monkeypatch.setattr(broker, "_get_json", boom)
+
+    with pytest.raises(BrokerError) as caught:
+        broker.account()
+
+    assert SECRET not in str(caught.value)
+
+
+def test_r14_a_timestamp_that_overflows_utc_is_an_order_data_error() -> None:
+    body = _order(filled_at="0001-01-01T00:00:00+05:00")
+
+    with pytest.raises(OrderDataError, match="filled_at"):
+        _broker(FakeGet(FakeResponse(200, body))).order_status(SCID)
+
+
+# --- round 15 -----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("field", ["symbol", "side", "status"])
+def test_r15_a_lookup_field_whose_repr_spells_a_key_is_refused(field: str) -> None:
+    get = FakeGet(FakeResponse(200, _order(**{field: "\x07PAYLOAD"})))
+
+    with pytest.raises(OrderDataError, match="echoes a credential") as caught:
+        _keyed("x07PAYLOAD", get).order_status(SCID)
+
+    assert "PAYLOAD" not in str(caught.value)
+
+
+def test_r15_a_422_lookup_without_filled_qty_is_not_a_zero_fill() -> None:
+    post = FakePost(FakeResponse(422, NOT_UNIQUE))
+    get = FakeGet(FakeResponse(200, _existing(status="canceled")))
+
+    result = _broker(get, post).submit(REQUEST)
+
+    assert result.status is SubmitStatus.DUPLICATE
+    assert result.broker_order_id == "ord-9"
+
+
+def test_r15_a_422_lookup_of_a_live_order_without_filled_qty_is_a_duplicate() -> None:
+    post = FakePost(FakeResponse(422, NOT_UNIQUE))
+    get = FakeGet(FakeResponse(200, _existing(status="accepted")))
+
+    assert _broker(get, post).submit(REQUEST).status is SubmitStatus.DUPLICATE
+
+
+def test_r15_a_cause_reaching_a_requests_error_only_through_its_context_is_dropped() -> None:
+    outer = ValueError("clean")
+    outer.__cause__ = KeyError("also clean")
+    outer.__context__ = requests.ConnectionError("down")
+
+    assert _broker()._safe_cause(outer) is None
+
+
+def test_r15_a_cause_whose_context_quotes_a_key_is_dropped_and_a_loop_ends() -> None:
+    outer = ValueError("clean")
+    inner = KeyError(SECRET)
+    outer.__cause__ = ValueError("clean too")
+    outer.__context__ = inner
+    inner.__context__ = outer  # a loop: the walk must end
+
+    assert _broker()._safe_cause(outer) is None
+
+
+def test_r15_a_clean_cause_and_context_with_a_loop_is_kept() -> None:
+    outer = ValueError("clean")
+    inner = KeyError("clean")
+    outer.__context__ = inner
+    inner.__context__ = outer
+
+    assert _broker()._safe_cause(outer) is outer
+
+
+def test_r15_order_ids_since_lists_every_client_order_id() -> None:
+    body = [{"client_order_id": "hf-2025-03-31-SPY-buy-5"}, {"client_order_id": "other"}]
+    get = FakeGet(FakeResponse(200, body))
+    since = datetime(2025, 3, 1, tzinfo=UTC)
+
+    assert _broker(get).order_ids_since(since) == ("hf-2025-03-31-SPY-buy-5", "other")
+    [(url, kwargs)] = get.calls
+    assert url == f"{BASE_URL}/v2/orders"
+    assert kwargs["params"] == {
+        "status": "all",
+        "after": "2025-03-01T00:00:00+00:00",
+        "limit": "500",
+        "direction": "desc",
+        "nested": "false",
+    }
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"not": "an array"},
+        [{"client_order_id": 5}],
+        ["not an object"],
+        [{"client_order_id": "x"}] * 500,
+    ],
+    ids=["object", "numeric-id", "non-object", "truncated"],
+)
+def test_r15_order_ids_since_refuses_a_body_it_cannot_trust(body: Any) -> None:
+    with pytest.raises(BrokerError):
+        _broker(FakeGet(FakeResponse(200, body))).order_ids_since(datetime(2025, 3, 1, tzinfo=UTC))
+
+
+def test_r15_order_ids_since_refuses_a_non_200_status() -> None:
+    with pytest.raises(BrokerError, match="HTTP 401"):
+        _broker(FakeGet(FakeResponse(401, {}))).order_ids_since(datetime(2025, 3, 1, tzinfo=UTC))

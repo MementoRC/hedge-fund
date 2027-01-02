@@ -246,6 +246,9 @@ class ScriptedBroker:
     def open_order_count(self) -> int:
         return self.open_orders
 
+    def order_ids_since(self, since: datetime) -> tuple[str, ...]:
+        return tuple(self.submitted)
+
     def positions(self) -> tuple[Holding, ...]:
         if self.positions_error is not None:
             raise self.positions_error

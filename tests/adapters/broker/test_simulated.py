@@ -200,6 +200,14 @@ def test_open_order_count_is_the_pending_orders_and_the_account_has_no_id() -> N
     assert broker.account().account_id is None
 
 
+def test_r15_order_ids_since_lists_every_submitted_id() -> None:
+    broker = _broker()
+    broker.submit(_request("c1"))
+    broker.submit(_request("c2"))
+
+    assert broker.order_ids_since(datetime(2024, 1, 1, tzinfo=UTC)) == ("c1", "c2")
+
+
 def test_orders_remember_the_submission_day() -> None:
     broker = _broker()
     broker.submit(_request("early"))

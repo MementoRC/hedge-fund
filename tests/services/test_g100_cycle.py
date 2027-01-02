@@ -17,6 +17,7 @@ from hedge_fund.domain.execution import SubmitStatus
 from hedge_fund.domain.g100 import G100_TICKERS, Approval, G100Status
 from hedge_fund.domain.orders import OrderAction
 from hedge_fund.engine.ledger.g100_submitted import counts_as_submitted, g100_submitted_orders
+from hedge_fund.ports.broker import BrokerError
 from hedge_fund.ports.data import DataProviderError
 from hedge_fund.ports.etf_prices import EtfBars
 from hedge_fund.ports.lock import CycleLockedError
@@ -462,6 +463,122 @@ def test_the_snapshot_is_saved_before_the_floor_refusals(
 
     [snapshot] = JsonSnapshotStore(world.root).snapshots()
     assert (snapshot.as_of, snapshot.equity) == (MARCH_31, equity)
+
+
+@pytest.mark.parametrize(
+    ("secret", "ticker"),
+    [
+        pytest.param(SECRET, f"X-{SECRET}", id="raw"),
+        pytest.param("ab\\ncd", "ab\ncd", id="escape-built"),
+    ],
+)
+def test_r11_a_position_symbol_echoing_a_credential_is_refused_before_any_write(
+    world: G100World, secret: str, ticker: str
+) -> None:
+    world.keys = G100Keys(key_id=KEY_ID, secret_key=secret, stock_key_id=STOCK_KEY_ID)
+    world.alpaca.positions = {ticker: 3}
+
+    with pytest.raises(BrokerError, match="symbol holds a credential") as refused:
+        world.run()  # the broker refuses its own key first; the cycle checks every other value
+
+    assert secret not in str(refused.value)
+    assert not (world.root / "account").exists()
+    assert world.alpaca.posted == []
+
+
+def test_r12_a_symbol_holding_any_g100_env_value_is_refused_before_any_write(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_EXTRA_TOKEN", "extra-token-r12")
+    world.alpaca.positions = {"X-extra-token-r12": 3}
+
+    with pytest.raises(G100RefusedError, match="configured credential") as refused:
+        world.run()
+
+    assert "extra-token-r12" not in str(refused.value)
+    assert not (world.root / "account").exists()
+
+
+def test_r12_a_symbol_the_report_spells_with_raw_non_ascii_and_an_escaped_surrogate_is_refused(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_EXTRA_TOKEN", "\u00e9\\ud800x")  # literal backslash-u
+    world.alpaca.positions = {"\u00e9\ud800x": 3}
+
+    with pytest.raises(G100RefusedError, match="configured credential"):
+        world.run()
+
+    assert not (world.root / "account").exists()
+
+
+def test_r13_a_symbol_the_ascii_json_spells_as_the_credential_is_refused_before_any_write(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_EXTRA_TOKEN", "\\u00e9x")  # literal backslash-u
+    world.alpaca.positions = {"\u00e9x": 3}
+
+    with pytest.raises(G100RefusedError, match="configured credential"):
+        world.run()
+
+    assert not (world.root / "account").exists()
+
+
+def test_r15_a_g100_order_of_the_month_at_the_broker_from_another_root_refuses_before_any_send(
+    world: G100World,
+) -> None:
+    world.alpaca.foreign_orders = [{"client_order_id": "hf-2025-03-31-SPY-buy-7"}]
+
+    with pytest.raises(G100RefusedError, match="broker already holds a G100 order") as refused:
+        world.run()
+
+    assert "hf-2025" not in str(refused.value)
+    assert world.alpaca.posted == []
+    assert _intents(world) == []
+    assert _only(world).status is G100Status.ERROR
+    assert not (world.root / "account").exists()
+
+
+def test_r15_an_order_of_another_month_at_the_broker_does_not_refuse(world: G100World) -> None:
+    world.alpaca.foreign_orders = [
+        {"client_order_id": "hf-2025-02-28-SPY-buy-7"},
+        {"client_order_id": "manual-2025-03-31"},
+    ]
+
+    assert world.run().status is G100Status.SUBMITTED
+
+
+def test_r15_the_auction_deadline_is_enforced_before_each_post(world: G100World) -> None:
+    closed = datetime(2025, 4, 1, 13, 30, tzinfo=UTC)  # 09:30 EDT: the window has closed
+
+    def clock() -> datetime:
+        return closed if len(world.alpaca.posted) >= 2 else MARCH_EVENING
+
+    world.now = clock  # type: ignore[assignment]
+
+    report = world.run()
+
+    assert len(world.alpaca.posted) == 2
+    assert report.status is G100Status.SUBMITTED
+    assert [leg.status for leg in report.orders] == [
+        SubmitStatus.ACCEPTED,
+        SubmitStatus.ACCEPTED,
+        SubmitStatus.SKIPPED,
+        SubmitStatus.SKIPPED,
+    ]
+    assert all("window" in (leg.reason or "") for leg in report.orders[2:])
+    assert set(g100_submitted_orders([report])) == set(world.alpaca.posted)
+
+
+def test_r14_the_approval_preview_is_masked_as_a_whole(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = "G100 rebalance for as_of 2025-03-31"  # noqa: S105  # nosec B105 (fake key)
+    monkeypatch.setenv("G100_APCA_EXTRA_TOKEN", token)
+
+    world.run()
+
+    assert world.gate.summaries
+    assert all(token not in summary for summary in world.gate.summaries)
 
 
 # --- steps 11-13 --------------------------------------------------------------------------

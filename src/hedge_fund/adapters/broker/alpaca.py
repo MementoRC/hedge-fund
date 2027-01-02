@@ -9,21 +9,29 @@ duplicate client_order_id.
 
 from __future__ import annotations
 
+import functools
 import math
 import os
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, cast
 
 import requests
 
 from hedge_fund.domain.execution import Account, OrderRequest, SubmitResult, SubmitStatus
 from hedge_fund.domain.ledger import OrderState, OrderStatus
 from hedge_fund.domain.orders import Holding, OrderAction
+from hedge_fund.engine.ledger import canonical_symbol
 from hedge_fund.ports.broker import BrokerError, OrderDataError
-from hedge_fund.redaction import redacted
+from hedge_fund.redaction import (
+    describe_cause,
+    exception_chain,
+    holds_secret,
+    mask_secrets,
+    safe_str,
+)
 
 BASE_URL = "https://paper-api.alpaca.markets"
 KEY_ID_ENV = "APCA_API_KEY_ID"
@@ -32,6 +40,7 @@ MIN_REQUEST_INTERVAL = 0.3  # seconds; stays under Alpaca's 200 requests per min
 MAX_RETRIES = 3
 BACKOFF_SECONDS = 1.0  # 1 s, 2 s, 4 s
 REQUEST_TIMEOUT = 30
+MAX_LISTED = 500  # Alpaca's page size for the order list
 
 ACCOUNT_PATH = "/v2/account"
 POSITIONS_PATH = "/v2/positions"
@@ -70,6 +79,21 @@ _PENDING_STATUSES = frozenset(
 HttpCall = Callable[..., Any]
 
 
+def _sealed[Method: Callable[..., Any]](method: Method) -> Method:
+    """Make a public method raise only errors with this broker's keys masked: whatever the
+    broker sent and a parser quoted (a field, a symbol, a chained ValueError) is scrubbed here."""
+
+    @functools.wraps(method)
+    def wrapper(self: AlpacaPaperBroker, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return method(self, *args, **kwargs)
+        except BrokerError as exc:
+            sealed = self._sealed_error(exc)
+        raise sealed  # outside the handler, so no __context__ keeps the original
+
+    return cast(Method, wrapper)
+
+
 class AlpacaPaperBroker:
     """Alpaca paper account: equity, signed holdings and market-on-open order submission.
 
@@ -102,6 +126,7 @@ class AlpacaPaperBroker:
         self._sleep = sleep if sleep is not None else time.sleep
         self._last_request: float | None = None
 
+    @_sealed
     def account(self) -> Account:
         """Account equity; the body must hold a string ``equity`` parsing to a finite float."""
         what = f"GET {ACCOUNT_PATH}"
@@ -116,11 +141,13 @@ class AlpacaPaperBroker:
         if not math.isfinite(value):
             raise BrokerError(f"{what}: equity {equity!r} is not finite")
         account_id = body.get("id")
+        if not isinstance(account_id, str) or not account_id:
+            return Account(equity=value, account_id=None)
         return Account(
-            equity=value,
-            account_id=account_id if isinstance(account_id, str) and account_id else None,
+            equity=value, account_id=self._clean_id(account_id, what, field="account id")
         )
 
+    @_sealed
     def open_order_count(self) -> int:
         """How many orders are open (Alpaca's ``status=open``, up to 500); BrokerError when
         the body is not an array."""
@@ -134,6 +161,7 @@ class AlpacaPaperBroker:
             raise BrokerError(f"GET {ORDERS_PATH}: body is not an array")
         return len(body)
 
+    @_sealed
     def positions(self) -> tuple[Holding, ...]:
         """Signed whole-share holdings sorted by ticker, one per ticker, none with zero shares.
 
@@ -147,6 +175,8 @@ class AlpacaPaperBroker:
         shares: dict[str, int] = {}
         for entry in body:
             ticker, signed = _position(entry)
+            if self._holds_key(ticker) or self._holds_key(canonical_symbol(ticker)):
+                raise BrokerError(f"GET {POSITIONS_PATH}: a position symbol holds a credential")
             if ticker in shares:
                 raise BrokerError(f"GET {POSITIONS_PATH}: duplicate symbol {ticker!r}")
             shares[ticker] = signed
@@ -156,6 +186,7 @@ class AlpacaPaperBroker:
             if signed != 0
         )
 
+    @_sealed
     def submit(self, request: OrderRequest) -> SubmitResult:
         """Market order for the opening auction (``time_in_force=opg``).
 
@@ -187,11 +218,40 @@ class AlpacaPaperBroker:
             order_id = self._clean_id(_order_id(_json(response, what), what), what)
             return _result(request, SubmitStatus.ACCEPTED, broker_order_id=order_id)
         if status == 403:
-            return _result(request, SubmitStatus.REJECTED, reason=_reason(response))
+            return _result(request, SubmitStatus.REJECTED, reason=self._scrub(_reason(response)))
         if status == 422:
-            return self._resolve_422(request, _reason(response))
+            return self._resolve_422(request, self._scrub(_reason(response)))
         raise BrokerError(f"{what}: HTTP {status}")
 
+    @_sealed
+    def order_ids_since(self, since: datetime) -> tuple[str, ...]:
+        """The client_order_id of every order (any status) submitted after ``since``, newest
+        first. BrokerError on a body that is not an array of objects with string ids, or a page
+        of MAX_LISTED orders (the list may be cut short, so it cannot be trusted)."""
+        what = f"GET {ORDERS_PATH}"
+        response = self._get_response(
+            ORDERS_PATH,
+            {
+                "status": "all",
+                "after": since.isoformat(),
+                "limit": str(MAX_LISTED),
+                "direction": "desc",
+                "nested": "false",
+            },
+        )
+        if response.status_code != 200:
+            raise BrokerError(f"{what}: HTTP {response.status_code}")
+        body = _json(response, what)
+        if not isinstance(body, list):
+            raise BrokerError(f"{what}: body is not an array")
+        if len(body) >= MAX_LISTED:
+            raise BrokerError(f"{what}: {MAX_LISTED} orders or more, the list may be cut short")
+        ids = [entry.get("client_order_id") if isinstance(entry, dict) else None for entry in body]
+        if not all(isinstance(client_order_id, str) for client_order_id in ids):
+            raise BrokerError(f"{what}: an order has no client_order_id")
+        return tuple(cast(list[str], ids))
+
+    @_sealed
     def order_status(self, client_order_id: str) -> OrderStatus:
         """The order with ``client_order_id``, read-only.
 
@@ -221,8 +281,17 @@ class AlpacaPaperBroker:
         try:
             body = response.json()
         except ValueError as exc:
-            raise OrderDataError(f"GET {LOOKUP_PATH}: invalid JSON: {exc}") from exc
-        return _order_status(body, client_order_id)
+            raise OrderDataError(f"GET {LOOKUP_PATH}: invalid JSON: {safe_str(exc)}") from exc
+        found = _order_status(body, client_order_id)
+        what = f"GET {LOOKUP_PATH}"
+        for label, text in (
+            ("order id", found.broker_order_id),
+            ("symbol", found.ticker),
+            ("side", found.side),
+            ("status", found.broker_state),
+        ):
+            self._clean_id(text or "", what, OrderDataError, field=label)
+        return found
 
     def _resolve_422(self, request: OrderRequest, reason: str) -> SubmitResult:
         """Alpaca does not document its duplicate-id response, so look the id up.
@@ -243,20 +312,66 @@ class AlpacaPaperBroker:
         order_id, order_status, filled = _existing_order(
             _json(response, what), client_order_id, what
         )
+        if order_status in _DEAD_STATUSES and filled is not None and filled == 0:
+            return _result(
+                request, SubmitStatus.REJECTED, reason=self._scrub(f"existing order {order_status}")
+            )
         order_id = self._clean_id(order_id, what)
-        if order_status in _DEAD_STATUSES and filled == 0:
-            return _result(request, SubmitStatus.REJECTED, reason=f"existing order {order_status}")
         return _result(request, SubmitStatus.DUPLICATE, broker_order_id=order_id)
 
-    def _clean_id(self, order_id: str, what: str) -> str:
+    def _clean_id(
+        self,
+        order_id: str,
+        what: str,
+        error: type[BrokerError] = BrokerError,
+        *,
+        field: str = "order id",
+    ) -> str:
         """``order_id``, refused (never rewritten, never quoted) if it echoes a credential.
 
-        The credentials are this broker's own keys and the ``G100_APCA_*`` ones; the stock
-        ``APCA_*`` names are never read here.
+        The credentials are this broker's own keys, the ones it sends, raw or escaped: a G100
+        broker is built with the G100 keys, a stock broker with the stock ones. No env var is
+        read here. ``error`` is what is raised; ``field`` names what was refused.
         """
-        if any(key in order_id for key in self._headers.values()) or redacted(order_id) != order_id:
-            raise BrokerError(f"{what}: the order id echoes a credential")
+        if self._holds_key(order_id):
+            raise error(f"{what}: the {field} echoes a credential")
         return order_id
+
+    def _holds_key(self, text: str) -> bool:
+        """Whether ``text`` holds a key this broker sends (one of 4+ chars), raw, escaped, or as
+        the report writes it."""
+        return holds_secret(text, self._headers.values())
+
+    def _scrub(self, message: str) -> str:
+        """``message`` with this broker's own keys masked (no env is read)."""
+        return mask_secrets(message, self._headers.values())
+
+    def _sendable(self) -> bool:
+        """Whether every header value encodes as Latin-1, which HTTP headers require."""
+        try:
+            for value in self._headers.values():
+                value.encode("latin-1")
+        except UnicodeEncodeError:
+            return False
+        return True
+
+    def _safe_cause(self, cause: BaseException | None) -> BaseException | None:
+        """``cause`` unless it, its notes, or anything it chains to quotes a key or is a Requests
+        error (which carries the request, so the headers), along both ``__cause__`` and
+        ``__context__`` links."""
+        for link in exception_chain(cause):
+            if isinstance(link, requests.RequestException) or self._holds_key(describe_cause(link)):
+                return None
+        return cause
+
+    def _sealed_error(self, exc: BrokerError) -> BrokerError:
+        """A fresh error of the same kind: message masked, cause kept only if it is safe.
+
+        Only the two known classes are rebuilt: a subclass's own constructor is never called."""
+        kind = OrderDataError if isinstance(exc, OrderDataError) else BrokerError
+        sealed = kind(self._scrub(safe_str(exc)))
+        sealed.__cause__ = self._safe_cause(exc.__cause__)
+        return sealed
 
     def _get_json(self, path: str) -> Any:
         """Parsed body of a GET that must answer 200."""
@@ -284,25 +399,34 @@ class AlpacaPaperBroker:
         BrokerError (chained to the last transport error, if any). Other request errors
         raise at once. Every other status is returned for the caller to map.
         """
+        if not self._sendable():  # requests would raise UnicodeEncodeError holding the value
+            raise BrokerError(f"{what}: a credential cannot be sent in an HTTP header")
         failure = ""
         cause: Exception | None = None
         for attempt in range(MAX_RETRIES + 1):
             if attempt:
                 self._sleep(BACKOFF_SECONDS * 2 ** (attempt - 1))
             self._throttle()
+            fatal: requests.RequestException | None = None
             try:
                 response = send()
             except (requests.Timeout, requests.ConnectionError) as exc:
-                failure, cause = f"{type(exc).__name__}: {exc}", exc
+                failure, cause = describe_cause(exc), exc
                 continue
             except requests.RequestException as exc:
-                raise BrokerError(f"{what}: {exc}") from exc
+                fatal = exc
+            if fatal is not None:  # raised outside the handler: no __context__ keeps the error
+                raise BrokerError(self._scrub(f"{what}: {safe_str(fatal)}")) from self._safe_cause(
+                    fatal
+                )
             status = response.status_code
             if status == 429 or status >= 500:
                 failure, cause = f"HTTP {status}", None
                 continue
             return response
-        raise BrokerError(f"{what}: {failure}; gave up after {MAX_RETRIES} retries") from cause
+        raise BrokerError(
+            self._scrub(f"{what}: {failure}; gave up after {MAX_RETRIES} retries")
+        ) from self._safe_cause(cause)
 
     def _throttle(self) -> None:
         if self._last_request is not None:
@@ -316,7 +440,7 @@ def _json(response: Any, what: str) -> Any:
     try:
         return response.json()
     except ValueError as exc:
-        raise BrokerError(f"{what}: invalid JSON: {exc}") from exc
+        raise BrokerError(f"{what}: invalid JSON: {safe_str(exc)}") from exc
 
 
 def _position(entry: Any) -> tuple[str, int]:
@@ -367,17 +491,19 @@ def _order_id(body: Any, what: str) -> str:
     return order_id
 
 
-def _existing_order(body: Any, client_order_id: str, what: str) -> tuple[str, str, Decimal]:
+def _existing_order(body: Any, client_order_id: str, what: str) -> tuple[str, str, Decimal | None]:
     """(id, status, filled_qty) of the looked-up order, which must carry ``client_order_id``.
 
-    ``filled_qty`` defaults to 0 when absent; a present one must be a finite, non-negative count.
+    ``filled_qty`` is None when absent (never assumed to be 0); a present one must be a finite,
+    non-negative count.
     """
     if not isinstance(body, dict) or body.get("client_order_id") != client_order_id:
         raise BrokerError(f"{what}: response is not the order {client_order_id!r}")
     order_id, status = body.get("id"), body.get("status")
     if not isinstance(order_id, str) or not order_id or not isinstance(status, str):
         raise BrokerError(f"{what}: order {client_order_id!r} lacks an id or a status")
-    return order_id, status, _filled_qty(body.get("filled_qty", "0"), what)
+    filled = _filled_qty(body["filled_qty"], what) if "filled_qty" in body else None
+    return order_id, status, filled
 
 
 def _order_status(body: Any, client_order_id: str) -> OrderStatus:
@@ -473,7 +599,10 @@ def _timestamp(value: Any, key: str, what: str) -> datetime:
         raise OrderDataError(f"{what}: {key} {value!r} is not an ISO 8601 timestamp") from exc
     if parsed.utcoffset() is None:
         raise OrderDataError(f"{what}: {key} {value!r} has no offset")
-    return parsed.astimezone(UTC)
+    try:
+        return parsed.astimezone(UTC)
+    except OverflowError as exc:  # an instant outside the datetime range once in UTC
+        raise OrderDataError(f"{what}: {key} {value!r} is out of range") from exc
 
 
 def _reason(response: Any) -> str:

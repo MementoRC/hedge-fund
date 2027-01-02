@@ -97,6 +97,88 @@ def test_apca_scope_explicit_names_are_the_only_ones_read(environ: _RecordingEnv
     assert "G100_APCA_API_SECRET_KEY" not in environ.reads
 
 
+class _StrictEnviron(dict[str, str]):
+    """An environ that records any path by which a stock APCA_* name or value is exposed."""
+
+    def __init__(self, data: dict[str, str]) -> None:
+        super().__init__(data)
+        self.stock_reads: list[str] = []
+
+    def _note(self, names: Any) -> None:
+        self.stock_reads.extend(n for n in names if n.startswith("APCA_"))
+
+    def __getitem__(self, key: str) -> str:
+        self._note([key])
+        return super().__getitem__(key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        self._note([key])
+        return super().get(key, default)
+
+    def __contains__(self, key: object) -> bool:
+        self._note([key] if isinstance(key, str) else [])
+        return super().__contains__(key)
+
+    def __iter__(self) -> Any:
+        return super().__iter__()  # names only; defined so dict(self) takes the slow path
+
+    def items(self) -> Any:
+        self._note(list(self))
+        return super().items()
+
+    def values(self) -> Any:
+        self._note(list(self))
+        return super().values()
+
+    def copy(self) -> Any:
+        self._note(list(self))
+        return super().copy()
+
+    def __or__(self, other: Any) -> Any:
+        self._note(list(self))
+        return super().__or__(other)
+
+
+@pytest.fixture
+def strict(monkeypatch: pytest.MonkeyPatch) -> _StrictEnviron:
+    monkeypatch.setenv(STOCK_NAME, STOCK_SECRET)
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", G100_SECRET)
+    recording = _StrictEnviron(dict(os.environ))
+    monkeypatch.setattr(os, "environ", recording)
+    return recording
+
+
+def test_r9_the_recorder_sees_a_whole_env_snapshot(strict: _StrictEnviron) -> None:
+    dict(os.environ)
+    assert STOCK_NAME in strict.stock_reads
+
+    strict.stock_reads.clear()
+    os.environ.copy()
+    assert STOCK_NAME in strict.stock_reads
+
+
+def test_r9_no_g100_path_touches_the_stock_secret_through_any_access(
+    tmp_path: Path, strict: _StrictEnviron
+) -> None:
+    text = f"a {G100_SECRET} b"
+    assert redacted(text) == "a <redacted> b"
+    assert json_safe(text) == "a <redacted> b"
+    assert safe_line(text) == "a <redacted> b"
+    store = JsonG100ReportStore(tmp_path)
+    store.save_intent(report(error=text))
+    store.save(report(error=text))
+    broker = AlpacaPaperBroker(
+        "key-id-value",
+        "key-secret-value",
+        post=lambda *_a, **_k: _Response(),
+        clock=lambda: 0.0,
+        sleep=lambda _s: None,
+    )
+    broker.submit(OrderRequest(order=leg("SPY", None).request.order, client_order_id="hf-1"))
+
+    assert strict.stock_reads == []
+
+
 class _Response:
     status_code = 200
 

@@ -13,7 +13,12 @@ from typing import Any
 
 from hedge_fund.adapters.account import JsonSnapshotStore
 from hedge_fund.adapters.account.file_lock import FileCycleLock
-from hedge_fund.adapters.broker.alpaca import ACCOUNT_PATH, POSITIONS_PATH, AlpacaPaperBroker
+from hedge_fund.adapters.broker.alpaca import (
+    ACCOUNT_PATH,
+    ORDERS_PATH,
+    POSITIONS_PATH,
+    AlpacaPaperBroker,
+)
 from hedge_fund.adapters.g100 import JsonG100ReportStore
 from hedge_fund.adapters.ledger import JsonFillStore
 from hedge_fund.domain.g100 import G100Report
@@ -70,6 +75,7 @@ class FakeAlpaca:
     positions: dict[str, int] = field(default_factory=dict)
     orders: dict[str, dict[str, Any]] = field(default_factory=dict)
     lookup_bodies: dict[str, Any] = field(default_factory=dict)
+    foreign_orders: list[dict[str, Any]] = field(default_factory=list)  # another root's orders
     reject_sides: set[str] = field(default_factory=set)
     reject_tickers: set[str] = field(default_factory=set)
     reject_message: str = "insufficient buying power"
@@ -90,6 +96,8 @@ class FakeAlpaca:
                 200,
                 [_position(ticker, shares) for ticker, shares in sorted(self.positions.items())],
             )
+        if url.endswith(ORDERS_PATH):
+            return FakeResponse(200, [*self.orders.values(), *self.foreign_orders])
         client_order_id = kwargs["params"]["client_order_id"]
         self.looked_up.append(client_order_id)
         if client_order_id in self.lookup_bodies:

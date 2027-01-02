@@ -222,7 +222,61 @@ def test_r8_a_saved_report_masks_a_credential_in_the_tracking_reason(
     )
 
 
+def test_r15_a_load_error_never_quotes_a_credential_or_chains_to_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "s3cret-token")
+    (tmp_path / "runs").mkdir()
+    (tmp_path / "runs" / "2025-03-31_20250331T233000Z.json").write_text(
+        json.dumps({"status": "s3cret-token"}), encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="unreadable G100 report") as caught:
+        JsonG100ReportStore(tmp_path).load_all()
+
+    assert "s3cret-token" not in str(caught.value)
+    assert caught.value.__cause__ is None
+
+
+def test_r15_a_save_error_never_quotes_a_credential_or_chains_to_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "s3cret-token")
+    bad: Any = ("s3cret-token", 5)
+
+    with pytest.raises(ValueError, match="would not decode") as caught:
+        JsonG100ReportStore(tmp_path).save(report(planned_client_order_ids=bad))
+
+    assert "s3cret-token" not in str(caught.value)
+    assert caught.value.__cause__ is None
+
+
+def test_r15_a_clean_load_error_keeps_its_cause(tmp_path: Path) -> None:
+    (tmp_path / "runs").mkdir()
+    (tmp_path / "runs" / "2025-03-31_20250331T233000Z.json").write_text(
+        json.dumps({"status": "nope"}), encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="unreadable G100 report") as caught:
+        JsonG100ReportStore(tmp_path).load_all()
+
+    assert isinstance(caught.value.__cause__, ValueError)
+
+
 def test_r8_a_credential_written_with_its_quote_marks_is_not_in_the_saved_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", '"quoted"')
+    store = JsonG100ReportStore(tmp_path)
+
+    store.save(report(error='key "quoted" refused'))
+
+    [path] = (tmp_path / "runs").glob("*.json")
+    assert '\\"quoted\\"' not in path.read_text(encoding="utf-8")
+    assert '"quoted"' not in json.loads(path.read_text(encoding="utf-8"))["error"]
+
+
+def test_r13_the_json_delimiters_are_not_part_of_the_credential(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("G100_APCA_API_SECRET_KEY", '"quoted"')
@@ -231,7 +285,7 @@ def test_r8_a_credential_written_with_its_quote_marks_is_not_in_the_saved_file(
     store.save(report(error="quoted"))
 
     [path] = (tmp_path / "runs").glob("*.json")
-    assert '"quoted"' not in path.read_text(encoding="utf-8")
+    assert json.loads(path.read_text(encoding="utf-8"))["error"] == "quoted"
 
 
 def test_r8_a_surrogate_escaped_credential_is_not_in_the_saved_file(
@@ -270,6 +324,143 @@ def test_r8_a_lone_surrogate_in_an_operational_field_does_not_lose_the_report(
     assert type(refusal) is ValueError, type(refusal)
     assert "would not decode" in str(refusal)
     assert not (tmp_path / "runs").exists() or not list((tmp_path / "runs").iterdir())
+
+
+def _nothing_written(root: Path) -> bool:
+    return not (root / "runs").exists() or not list((root / "runs").iterdir())
+
+
+def test_r9_an_id_whose_escaping_rebuilds_a_credential_is_refused_before_anything_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Rule pinned: save refuses (the module's ValueError, nothing written) rather than
+    # let the surrogate escape recreate a configured value on disk.
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "ord-\\ud800")  # a literal backslash
+    odd = dataclasses.replace(leg("SPY", SubmitStatus.ACCEPTED), broker_order_id="ord-\ud800")
+
+    with pytest.raises(ValueError, match="would not decode") as caught:
+        JsonG100ReportStore(tmp_path).save(report(orders=(odd,)))
+
+    assert type(caught.value) is ValueError
+    assert _nothing_written(tmp_path)
+
+
+def test_r9_adjacent_lone_surrogates_are_refused_not_silently_combined(
+    tmp_path: Path,
+) -> None:
+    # Rule pinned: an id that would not read back exactly (two lone surrogates the JSON
+    # decoder fuses into one astral char) is refused with the module's ValueError, nothing written.
+    pair = "\ud83d\ude00"
+    odd = dataclasses.replace(leg("SPY", SubmitStatus.ACCEPTED), broker_order_id=f"ord-{pair}")
+    store = JsonG100ReportStore(tmp_path)
+
+    with pytest.raises(ValueError, match="would not decode") as caught:
+        store.save(report(orders=(odd,)))
+
+    assert type(caught.value) is ValueError
+    assert _nothing_written(tmp_path)
+
+
+def test_r9_a_lone_surrogate_id_is_saved_and_reads_back_exactly(tmp_path: Path) -> None:
+    odd = dataclasses.replace(leg("SPY", SubmitStatus.ACCEPTED), broker_order_id="ord-\ud800-1")
+    store = JsonG100ReportStore(tmp_path)
+
+    store.save(report(orders=(odd,)))
+
+    [path] = (tmp_path / "runs").glob("*.json")
+    path.read_bytes().decode("utf-8")  # the file is valid UTF-8
+    [loaded] = store.load_all()
+    assert loaded.orders[0].broker_order_id == "ord-\ud800-1"
+
+
+def test_r10_a_position_symbol_echoing_a_credential_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "g100-secret-r10")
+
+    with pytest.raises(ValueError, match="would not decode") as caught:
+        JsonG100ReportStore(tmp_path).save(report(holdings=(Holding("X-g100-secret-r10", 3),)))
+
+    assert "g100-secret-r10" not in str(caught.value)
+    assert _nothing_written(tmp_path)
+
+
+def test_r10_a_veto_detail_echoing_a_credential_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "g100-secret-r10")
+    vetoed = report(violations=(Violation("weight:X", 0.3, 0.2, "X-g100-secret-r10 too big"),))
+
+    with pytest.raises(ValueError, match="would not decode"):
+        JsonG100ReportStore(tmp_path).save(vetoed)
+
+    assert _nothing_written(tmp_path)
+
+
+def test_r10_an_escape_that_spells_a_credential_without_surrogates_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "ab\\ncd")  # a literal backslash and n
+    odd = dataclasses.replace(leg("SPY", SubmitStatus.ACCEPTED), broker_order_id="ab\ncd")
+
+    with pytest.raises(ValueError, match="would not decode"):
+        JsonG100ReportStore(tmp_path).save(report(orders=(odd,)))
+
+    assert _nothing_written(tmp_path)
+
+
+def test_r10_a_field_name_equal_to_a_credential_is_not_a_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "client_order_id")
+    odd = dataclasses.replace(leg("SPY", SubmitStatus.ACCEPTED), broker_order_id="ord-\ud800-1")
+    store = JsonG100ReportStore(tmp_path)
+
+    store.save(report(orders=(odd,)))
+
+    [loaded] = store.load_all()
+    assert loaded.orders[0].broker_order_id == "ord-\ud800-1"
+
+
+def test_r11_a_raw_match_of_one_credential_does_not_hide_an_escape_built_other(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_KEY_ID", "abcd-one")
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "ab\\ncd")  # a literal backslash and n
+    odd = dataclasses.replace(leg("SPY", SubmitStatus.ACCEPTED), broker_order_id="abcd-one ab\ncd")
+
+    with pytest.raises(ValueError, match="would not decode"):
+        JsonG100ReportStore(tmp_path).save(report(orders=(odd,)))
+
+    assert _nothing_written(tmp_path)
+
+
+def test_r11_json_delimiters_alone_never_count_as_a_credential(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", '"submitted"')
+    store = JsonG100ReportStore(tmp_path)
+
+    store.save(report(status=G100Status.SUBMITTED))
+
+    [loaded] = store.load_all()
+    assert loaded.status is G100Status.SUBMITTED
+
+
+def test_r11_a_dynamic_key_whose_escape_spells_a_credential_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "ab\\ncd")  # a literal backslash and n
+    full = _full()
+    assert isinstance(full.tracking, G100Tracking)
+    odd = dataclasses.replace(
+        full, tracking=dataclasses.replace(full.tracking, slippage={"ab\ncd": 0.1})
+    )
+
+    with pytest.raises(ValueError, match="would not decode"):
+        JsonG100ReportStore(tmp_path).save(odd)
+
+    assert _nothing_written(tmp_path)
 
 
 class _Opaque:

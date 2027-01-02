@@ -24,12 +24,13 @@ from hedge_fund.adapters.data.yfinance_etf import YFinanceEtfBars
 from hedge_fund.adapters.g100 import JsonG100ReportStore
 from hedge_fund.adapters.ledger import JsonFillStore
 from hedge_fund.domain.execution import SubmitStatus
-from hedge_fund.domain.g100 import G100Leg, G100Report, G100Status
+from hedge_fund.domain.g100 import G100Leg, G100Report, G100Status, TrackingExcluded
 from hedge_fund.domain.orders import OrderAction
+from hedge_fund.domain.risk import Violation
 from hedge_fund.ports.data import DataProviderError
 from hedge_fund.ports.g100_reports import G100ReportStore
-from hedge_fund.redaction import one_line
-from hedge_fund.services.g100_cycle import G100Keys
+from hedge_fund.redaction import one_line, redacted
+from hedge_fund.services.g100_cycle import G100Keys, G100RefusedError
 from tests.cycle_world import Clock
 from tests.g100_factories import leg as g100_leg
 from tests.g100_factories import report as g100_report
@@ -177,6 +178,7 @@ def test_a_rejected_sell_with_skipped_buys_counts_one_failed_leg(
 def test_a_failed_leg_reason_is_redacted_and_kept_on_one_line(
     world: G100World, keys: dict[str, str]
 ) -> None:
+    _broker_holds_the_env_keys(world, keys)
     world.alpaca.reject_sides = {"buy"}
     world.alpaca.reject_message = f"bad {keys['G100_APCA_API_KEY_ID']}\nsecond\tline\x1b[0m"
 
@@ -459,6 +461,7 @@ def test_a_save_error_cause_whose_str_raises_still_reports_the_save_error(
 def test_a_failed_leg_reason_is_redacted_on_the_save_error_path(
     world: G100World, monkeypatch: pytest.MonkeyPatch, keys: dict[str, str]
 ) -> None:
+    _broker_holds_the_env_keys(world, keys)
     world.alpaca.reject_sides = {"buy"}
     world.alpaca.reject_message = f"bad {keys['G100_APCA_API_SECRET_KEY']}\nsecond"
     monkeypatch.setattr(
@@ -773,6 +776,15 @@ def keys(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
     return _KEYS
 
 
+def _broker_holds_the_env_keys(world: G100World, keys: dict[str, str]) -> None:
+    """As in production: the broker sends the very G100 values the environment holds."""
+    world.keys = G100Keys(
+        key_id=keys["G100_APCA_API_KEY_ID"],
+        secret_key=keys["G100_APCA_API_SECRET_KEY"],
+        stock_key_id=keys["APCA_API_KEY_ID"],
+    )
+
+
 @pytest.mark.parametrize(
     "setup",
     [
@@ -821,6 +833,193 @@ def test_the_real_key_refusals_never_print_the_key_values(
     for value in keys.values():
         assert value not in result.stdout
         assert value not in result.stderr
+
+
+def test_r9_the_tracking_reason_never_prints_a_credential(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "g100-secret-c41d08"  # noqa: S105  # nosec B105 (fake test key)
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
+    excluded = TrackingExcluded(f"tracking unavailable: 401 for {secret}", None, None)
+    monkeypatch.setattr(cli, "run_g100_cycle", lambda deps, options: g100_report(tracking=excluded))
+
+    result = _at(world)
+
+    assert "tracking: excluded" in result.stdout
+    assert secret not in result.stdout
+    assert secret not in result.stderr
+
+
+def test_r10_a_refusal_echoing_a_credential_never_prints_it(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "g100-secret-r10"  # noqa: S105  # nosec B105 (fake test key)
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
+
+    def refuse(deps: object, options: object) -> G100Report:
+        raise G100RefusedError(f"asset_class {secret!r} is not us_equity")
+
+    monkeypatch.setattr(cli, "run_g100_cycle", refuse)
+
+    result = _at(world)
+
+    assert result.exit_code == 1
+    assert "asset_class" in result.stderr
+    assert secret not in result.stdout
+    assert secret not in result.stderr
+
+
+def test_r10_a_veto_text_echoing_a_credential_never_prints_it(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "g100-secret-r10"  # noqa: S105  # nosec B105 (fake test key)
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
+    vetoed = g100_report(violations=(Violation("weight:X", 0.3, 0.2, f"{secret} too big"),))
+    monkeypatch.setattr(cli, "run_g100_cycle", lambda deps, options: vetoed)
+
+    result = _at(world)
+
+    assert "veto weight:X" in result.stdout
+    assert secret not in result.stdout
+    assert secret not in result.stderr
+
+
+def test_r11_the_save_error_summary_never_prints_a_credential_in_a_veto_check(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "g100-secret-r11"  # noqa: S105  # nosec B105 (fake test key)
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
+    vetoed = g100_report(violations=(Violation(f"ticker:{secret}", 0.3, 0.2, "too big"),))
+    monkeypatch.setattr(cli, "run_g100_cycle", lambda deps, options: vetoed)
+
+    result = _at(world)
+
+    assert "veto ticker:" in result.stdout
+    assert secret not in result.stdout
+    assert secret not in result.stderr
+
+
+def test_r12_an_error_whose_ansi_codes_hide_a_credential_never_prints_it(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "g100-secret-r12"  # noqa: S105  # nosec B105 (fake test key)
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
+
+    def crash(deps: object, options: object) -> G100Report:
+        raise RuntimeError("bad position g100-\x1b[0msecret-r12")
+
+    monkeypatch.setattr(cli, "run_g100_cycle", crash)
+
+    result = _at(world)
+
+    assert result.exit_code == 1
+    assert "RuntimeError: bad position" in result.stderr
+    assert secret not in result.stdout
+    assert secret not in result.stderr
+
+
+def test_r12_a_veto_whose_fields_join_into_a_credential_never_prints_it(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "g100: secret-r12"  # noqa: S105  # nosec B105 (fake test key)
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
+    vetoed = g100_report(violations=(Violation("g100", 0.3, 0.2, "secret-r12"),))
+    monkeypatch.setattr(cli, "run_g100_cycle", lambda deps, options: vetoed)
+
+    result = _at(world)
+
+    assert "veto" in result.stdout
+    assert secret not in result.stdout
+    assert secret not in result.stderr
+
+
+def test_r12_a_client_order_id_holding_a_credential_is_masked_on_display(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "g100-secret-r12"  # noqa: S105  # nosec B105 (fake test key)
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
+    sent = g100_report(orders=(g100_leg(secret, SubmitStatus.ACCEPTED),))
+    monkeypatch.setattr(cli, "run_g100_cycle", lambda deps, options: sent)
+
+    result = _at(world)
+
+    assert "ACCEPTED".lower() in result.stdout.lower()
+    assert secret not in result.stdout
+    assert sent.orders[0].request.client_order_id.endswith("buy-10")  # storage is unchanged
+    assert secret in sent.orders[0].request.client_order_id
+
+
+def test_r13_the_error_prefix_is_masked_with_the_rest_of_the_line(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "error: RuntimeError: hidden"  # noqa: S105  # nosec B105 (fake test key)
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
+
+    def crash(deps: object, options: object) -> G100Report:
+        raise RuntimeError("hidden")
+
+    monkeypatch.setattr(cli, "run_g100_cycle", crash)
+
+    result = _at(world)
+
+    assert result.exit_code == 1
+    assert secret not in result.stderr
+
+
+def test_r13_a_summary_label_is_masked_with_the_rest_of_the_line(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "tracking: none"  # noqa: S105  # nosec B105 (fake test key)
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
+    monkeypatch.setattr(cli, "run_g100_cycle", lambda deps, options: g100_report())
+
+    result = _at(world)
+
+    assert secret not in result.stdout
+
+
+def test_r13_the_save_error_line_is_masked_with_its_label(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "error: the G100 report was not saved: OSError: disk"  # noqa: S105  # nosec B105
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", secret)
+
+    def unsaved(deps: object, options: object) -> G100Report:
+        raise cli.G100ReportSaveError(g100_report()) from OSError("disk")
+
+    monkeypatch.setattr(cli, "run_g100_cycle", unsaved)
+
+    result = _at(world)
+
+    assert result.exit_code == 1
+    assert secret not in result.stderr
+
+
+def test_r14_the_failed_order_notice_is_masked_with_its_label(
+    world: G100World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "g100: 4 order(s) failed; see report"  # noqa: S105  # nosec B105 (fake test key)
+    monkeypatch.setenv("G100_APCA_EXTRA_TOKEN", secret)
+    world.alpaca.reject_sides = {"buy"}
+
+    result = _at(world)
+
+    assert result.exit_code == 3
+    assert secret not in result.stderr
+
+
+def test_r14_a_credential_with_a_newline_in_the_root_is_masked_in_the_summary(
+    world: G100World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    secret = "ro\not"  # noqa: S105  # nosec B105 (fake test key holding a newline)
+    monkeypatch.setenv("G100_APCA_EXTRA_TOKEN", secret)
+    monkeypatch.setattr(cli, "run_g100_cycle", lambda deps, options: g100_report())
+
+    result = _invoke("--root", str(tmp_path / secret))
+
+    assert result.exit_code == 0
+    assert secret not in result.stdout
+    assert "ro" + "\n" + "ot" not in result.stdout
 
 
 def test_build_g100_deps_wires_the_real_adapters(
@@ -953,7 +1152,7 @@ def test_crossing_variants_leave_no_fragment_and_the_result_is_stable(
         _only_apca(monkeypatch)
         for i, value in enumerate(order):
             monkeypatch.setenv(f"G100_APCA_V{i}", value)
-        outputs.append(cli._redacted("xx abcdefghijkl yy"))
+        outputs.append(redacted("xx abcdefghijkl yy"))
 
     assert outputs == ["xx <redacted> yy"] * 2
     for secret in (first, second):
@@ -963,13 +1162,13 @@ def test_crossing_variants_leave_no_fragment_and_the_result_is_stable(
 def test_adjacent_credentials_collapse_into_one_mask(monkeypatch: pytest.MonkeyPatch) -> None:
     _only_apca(monkeypatch, G100_APCA_A="abcdefgh", G100_APCA_B="wxyz1234")
 
-    assert cli._redacted("k abcdefghwxyz1234 k") == "k <redacted> k"
+    assert redacted("k abcdefghwxyz1234 k") == "k <redacted> k"
 
 
 def test_a_later_credential_never_rewrites_an_earlier_mask(monkeypatch: pytest.MonkeyPatch) -> None:
     _only_apca(monkeypatch, G100_APCA_A="abcdefgh", G100_APCA_B="redacte")
 
-    out = cli._redacted("abcdefgh")
+    out = redacted("abcdefgh")
 
     assert "abcdefgh" not in out
     assert "redacte" not in out
@@ -981,7 +1180,7 @@ def test_a_short_or_blank_env_value_is_ignored(monkeypatch: pytest.MonkeyPatch, 
     _only_apca(monkeypatch, G100_APCA_A=value)
     text = "a table of abacus, ab abc  x\ty   z\t\nw"
 
-    assert cli._redacted(text) == text
+    assert redacted(text) == text
 
 
 def test_a_padded_credential_is_masked_without_its_padding(
@@ -989,8 +1188,8 @@ def test_a_padded_credential_is_masked_without_its_padding(
 ) -> None:
     _only_apca(monkeypatch, G100_APCA_A=" tok3nvalue \n")
 
-    assert cli._redacted("echo tok3nvalue ok") == "echo <redacted> ok"
-    assert cli._redacted("echo  tok3nvalue\n ok") == "echo  <redacted>\n ok"
+    assert redacted("echo tok3nvalue ok") == "echo <redacted> ok"
+    assert redacted("echo  tok3nvalue\n ok") == "echo  <redacted>\n ok"
 
 
 def test_a_str_subclass_cause_text_cannot_exit_the_process(

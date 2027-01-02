@@ -13,7 +13,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from datetime import UTC, date
 from pathlib import Path
 from typing import Any
@@ -38,7 +38,15 @@ from hedge_fund.domain.g100 import (
 )
 from hedge_fund.domain.orders import Holding, Order, OrderAction, OrderPlan
 from hedge_fund.domain.risk import Violation
-from hedge_fund.redaction import json_safe
+from hedge_fund.redaction import (
+    builds_credential,
+    describe_cause,
+    exception_chain,
+    json_safe,
+    safe_lines,
+    spells_credential,
+    written_form,
+)
 
 G100_RUNS_DIR = "runs"
 UNRESOLVED = "unresolved"
@@ -92,12 +100,21 @@ class JsonG100ReportStore:
             )
             body = json.dumps(encoded, indent=2, allow_nan=False, ensure_ascii=False)
             # a lone surrogate (an operational field) would not encode as UTF-8: JSON-escape it
-            body = _LONE_SURROGATE.sub(lambda m: f"\\u{ord(m.group()):04x}", body)
-            decode_g100_report(json.loads(body))
+            body = _escape_surrogates(body)
+            # an operational value is never rewritten: one that holds a credential as it is stays
+            # (an id may legitimately contain a short configured value), but the escaping must not
+            # build one, and a broker-supplied symbol or a veto text must not hold one at all
+            if any(_escape_builds_credential(text) for text in _string_values(encoded)):
+                raise ValueError("the JSON escapes would spell a configured credential")
+            if any(spells_credential(text) for text in _broker_text(report)):
+                raise ValueError("a symbol or veto text holds a configured credential")
+            loaded = json.loads(body)
+            if _escape_surrogates(json.dumps(loaded, indent=2, ensure_ascii=False)) != body:
+                raise ValueError("the text would not read back exactly")
+            decode_g100_report(loaded)
         except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:
-            raise ValueError(
-                f"{path.name}: G100 report would not decode: {type(exc).__name__}: {exc}"
-            ) from exc
+            problem = f"{path.name}: G100 report would not decode: {describe_cause(exc)}"
+            raise ValueError(safe_lines(problem)) from _safe_cause(exc)
         try:
             atomic_create(path, lambda tmp: tmp.write_text(body, encoding="utf-8"))
         except FileExistsError as exc:
@@ -118,9 +135,8 @@ class JsonG100ReportStore:
             try:
                 reports.append(decode_g100_report(json.loads(path.read_text(encoding="utf-8"))))
             except (KeyError, TypeError, ValueError, AttributeError, OverflowError, OSError) as exc:
-                raise ValueError(
-                    f"{path.name}: unreadable G100 report: {type(exc).__name__}: {exc}"
-                ) from exc
+                problem = f"{path.name}: unreadable G100 report: {describe_cause(exc)}"
+                raise ValueError(safe_lines(problem)) from _safe_cause(exc)
         return tuple(sorted(reports, key=lambda report: report.started_at))
 
 
@@ -164,6 +180,65 @@ def decode_g100_report(obj: Mapping[str, Any]) -> G100Report:
         failed_stage=_optional_str(obj["failed_stage"]),
         error=_optional_str(obj["error"]),
     )
+
+
+def _escape_surrogates(text: str) -> str:
+    return _LONE_SURROGATE.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
+
+
+_SCHEMA_KEYS = frozenset(
+    field.name
+    for cls in (
+        G100Report,
+        G100Leg,
+        OrderRequest,
+        Order,
+        OrderPlan,
+        G100Tracking,
+        TrackingExcluded,
+        Violation,
+    )
+    for field in dataclasses.fields(cls)
+)
+
+
+def _string_values(node: Any) -> Iterator[str]:
+    """Every string VALUE and every dynamic key (a ticker, an order id) under ``node``.
+
+    A fixed schema field name is never checked.
+    """
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, Mapping):
+        for key, item in node.items():
+            if key not in _SCHEMA_KEYS:
+                yield from _string_values(key)
+            yield from _string_values(item)
+    elif isinstance(node, list | tuple):
+        for item in node:
+            yield from _string_values(item)
+
+
+def _escape_builds_credential(value: str) -> bool:
+    """Whether the written form of ``value`` holds a credential that ``value`` itself does not."""
+    return builds_credential(value, written_form(value))
+
+
+def _broker_text(report: G100Report) -> Iterator[str]:
+    """The texts that come from the broker and are printed: symbols and veto checks / details."""
+    for holding in report.holdings:
+        yield _str(holding.ticker)
+    for violation in report.violations:
+        yield _str(violation.check)
+        yield _str(violation.detail)
+
+
+def _safe_cause(exc: BaseException) -> BaseException | None:
+    """``exc`` unless it, or anything it chains to, quotes a configured credential."""
+    for link in exception_chain(exc):
+        if spells_credential(describe_cause(link)):
+            return None
+    return exc
 
 
 def _diagnostic(value: Any) -> str | None:

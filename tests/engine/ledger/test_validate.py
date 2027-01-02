@@ -97,6 +97,20 @@ def test_a_dot_symbol_matches_the_dash_request_and_the_fill_keeps_the_request_ti
     assert fill.ticker == "BRK-B"
 
 
+@pytest.mark.parametrize(
+    ("filled", "message"),
+    [
+        pytest.param("1E+300000", "filled_shares 1E.300000 exceeds the 10 requested", id="over"),
+        pytest.param("-1E+300000", "with -1E.300000 filled shares", id="under"),
+    ],
+)
+def test_r14_an_exponent_form_filled_qty_is_compared_before_any_int_conversion(
+    filled: str, message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        _fill(dataclasses.replace(STATUS, filled_shares=Decimal(filled)))
+
+
 def test_an_integral_decimal_with_a_fraction_part_is_whole() -> None:
     fill = _fill(dataclasses.replace(STATUS, filled_shares=Decimal("10.0")))
     assert fill.filled_shares == 10

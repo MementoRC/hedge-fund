@@ -133,6 +133,10 @@ class SimulatedBroker:
     def open_order_count(self) -> int:
         return sum(1 for sim in self.orders.values() if sim.state is OrderState.PENDING)
 
+    def order_ids_since(self, since: datetime) -> tuple[str, ...]:
+        """Every order's id, in submission order (the simulation keeps no submission clock)."""
+        return tuple(self.orders)
+
     def positions(self) -> tuple[Holding, ...]:
         return tuple(Holding(t, n) for t, n in sorted(self.shares.items()) if n != 0)
 

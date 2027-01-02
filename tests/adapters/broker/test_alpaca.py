@@ -723,7 +723,7 @@ def test_422_with_a_live_or_filled_order_is_duplicate(status: str) -> None:
 
 @pytest.mark.parametrize("status", ["canceled", "expired", "rejected"])
 def test_422_with_a_dead_order_is_rejected(status: str) -> None:
-    get = FakeGet(FakeResponse(200, _existing(status=status)))
+    get = FakeGet(FakeResponse(200, _existing(status=status, filled_qty="0")))
     post = FakePost(FakeResponse(422, NOT_UNIQUE))
     assert _broker(get, post).submit(REQUEST) == _result(
         SubmitStatus.REJECTED, reason=f"existing order {status}"
@@ -1400,3 +1400,97 @@ def test_r14_a_timestamp_that_overflows_utc_is_an_order_data_error() -> None:
 
     with pytest.raises(OrderDataError, match="filled_at"):
         _broker(FakeGet(FakeResponse(200, body))).order_status(SCID)
+
+
+# --- round 15 -----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("field", ["symbol", "side", "status"])
+def test_r15_a_lookup_field_whose_repr_spells_a_key_is_refused(field: str) -> None:
+    get = FakeGet(FakeResponse(200, _order(**{field: "\x07PAYLOAD"})))
+
+    with pytest.raises(OrderDataError, match="echoes a credential") as caught:
+        _keyed("x07PAYLOAD", get).order_status(SCID)
+
+    assert "PAYLOAD" not in str(caught.value)
+
+
+def test_r15_a_422_lookup_without_filled_qty_is_not_a_zero_fill() -> None:
+    post = FakePost(FakeResponse(422, NOT_UNIQUE))
+    get = FakeGet(FakeResponse(200, _existing(status="canceled")))
+
+    result = _broker(get, post).submit(REQUEST)
+
+    assert result.status is SubmitStatus.DUPLICATE
+    assert result.broker_order_id == "ord-9"
+
+
+def test_r15_a_422_lookup_of_a_live_order_without_filled_qty_is_a_duplicate() -> None:
+    post = FakePost(FakeResponse(422, NOT_UNIQUE))
+    get = FakeGet(FakeResponse(200, _existing(status="accepted")))
+
+    assert _broker(get, post).submit(REQUEST).status is SubmitStatus.DUPLICATE
+
+
+def test_r15_a_cause_reaching_a_requests_error_only_through_its_context_is_dropped() -> None:
+    outer = ValueError("clean")
+    outer.__cause__ = KeyError("also clean")
+    outer.__context__ = requests.ConnectionError("down")
+
+    assert _broker()._safe_cause(outer) is None
+
+
+def test_r15_a_cause_whose_context_quotes_a_key_is_dropped_and_a_loop_ends() -> None:
+    outer = ValueError("clean")
+    inner = KeyError(SECRET)
+    outer.__cause__ = ValueError("clean too")
+    outer.__context__ = inner
+    inner.__context__ = outer  # a loop: the walk must end
+
+    assert _broker()._safe_cause(outer) is None
+
+
+def test_r15_a_clean_cause_and_context_with_a_loop_is_kept() -> None:
+    outer = ValueError("clean")
+    inner = KeyError("clean")
+    outer.__context__ = inner
+    inner.__context__ = outer
+
+    assert _broker()._safe_cause(outer) is outer
+
+
+def test_r15_order_ids_since_lists_every_client_order_id() -> None:
+    body = [{"client_order_id": "hf-2025-03-31-SPY-buy-5"}, {"client_order_id": "other"}]
+    get = FakeGet(FakeResponse(200, body))
+    since = datetime(2025, 3, 1, tzinfo=UTC)
+
+    assert _broker(get).order_ids_since(since) == ("hf-2025-03-31-SPY-buy-5", "other")
+    [(url, kwargs)] = get.calls
+    assert url == f"{BASE_URL}/v2/orders"
+    assert kwargs["params"] == {
+        "status": "all",
+        "after": "2025-03-01T00:00:00+00:00",
+        "limit": "500",
+        "direction": "desc",
+        "nested": "false",
+    }
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"not": "an array"},
+        [{"client_order_id": 5}],
+        ["not an object"],
+        [{"client_order_id": "x"}] * 500,
+    ],
+    ids=["object", "numeric-id", "non-object", "truncated"],
+)
+def test_r15_order_ids_since_refuses_a_body_it_cannot_trust(body: Any) -> None:
+    with pytest.raises(BrokerError):
+        _broker(FakeGet(FakeResponse(200, body))).order_ids_since(datetime(2025, 3, 1, tzinfo=UTC))
+
+
+def test_r15_order_ids_since_refuses_a_non_200_status() -> None:
+    with pytest.raises(BrokerError, match="HTTP 401"):
+        _broker(FakeGet(FakeResponse(401, {}))).order_ids_since(datetime(2025, 3, 1, tzinfo=UTC))

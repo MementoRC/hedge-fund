@@ -2,7 +2,8 @@
 
 Every port is injected through ``G100Deps``; the CLI is the composition root. Steps, in order:
 1 keys, options and terminal; 2 the book lock; 3 the G100 window; 4 as_of from a fresh fetch
-of raw closes; 5 already submitted; 6 settle earlier orders and refuse while one is pending;
+of raw closes; 5 already submitted; 6 settle earlier orders and refuse while one is pending, then refuse a month the broker
+already holds a G100 order for (another root); the window is re-checked before every POST;
 7 the account read and tracking; 8 the plan; 9 the guards (the risk veto); 10 console
 approval; 11 the window re-check; 12 submission; 13 the report. Steps 1-5 make no broker call.
 
@@ -23,7 +24,7 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import pandas as pd
 
@@ -257,6 +258,7 @@ def _steps(deps: G100Deps, run: _Run, options: G100Options, held: ExitStack) -> 
     reports = deps.reports.load_all()
     _check_not_submitted(reports, as_of)
     _settle(deps, run, broker, reports)
+    _check_broker_month(run, broker, as_of)
     equity = _read_account(deps, run, broker, as_of)
     run.tracking = _track(deps, run, reports, as_of, equity)
     plan = _plan(run, as_of, equity)
@@ -429,6 +431,24 @@ def _settle(deps: G100Deps, run: _Run, broker: Broker, reports: Sequence[G100Rep
         )
     if pending:
         raise G100RefusedError(_pending_message(pending, at))
+
+
+def _check_broker_month(run: _Run, broker: Broker, as_of: date) -> None:
+    """Step 6b: refuse a month the broker already holds a G100 order for, from any root.
+
+    The lock and the reports are per root, so two roots on one paper account could both pass
+    step 5. The broker is the record they share: every order id is ``hf-<as_of>-...``, so any
+    order (of any status) whose id starts ``hf-<YYYY-MM>-`` means the month is used. The ids are
+    never quoted back.
+    """
+    run.stage = "broker_month"
+    prefix = f"hf-{as_of:%Y-%m}-"
+    since = datetime(as_of.year, as_of.month, 1, tzinfo=UTC)
+    if any(cid.startswith(prefix) for cid in broker.order_ids_since(since)):
+        raise G100RefusedError(
+            f"the broker already holds a G100 order for {as_of:%Y-%m} (another root on this "
+            "account submitted it); nothing is planned"
+        )
 
 
 @dataclass(frozen=True)
@@ -658,7 +678,7 @@ def _execute(deps: G100Deps, run: _Run, broker: Broker, plan: OrderPlan) -> None
     run.intent = intent
     run.legs = legs
     try:
-        execution = execute_plan(plan, broker)
+        execution = execute_plan(plan, broker, refuse_send=lambda: _window_closed(deps, run))
         run.legs = tuple(
             G100Leg(
                 request=result.request,
@@ -672,6 +692,15 @@ def _execute(deps: G100Deps, run: _Run, broker: Broker, plan: OrderPlan) -> None
         run.interrupted = True
         run.planned_ids = ids
         raise
+
+
+def _window_closed(deps: G100Deps, run: _Run) -> str | None:
+    """Asked before every order is sent: why it must not go out (the window closed, or the
+    auction day moved on), else None. A skipped order is never a sent one."""
+    at = deps.now()
+    if in_g100_window(at) and g100_fill_deadline(at) == g100_fill_deadline(run.started_at):
+        return None
+    return f"the G100 window closed before this order was sent ({at.astimezone(UTC):%H:%M} UTC)"
 
 
 def plan_summary(plan: OrderPlan, equity: float) -> str:

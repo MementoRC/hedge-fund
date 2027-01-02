@@ -38,7 +38,15 @@ from hedge_fund.domain.g100 import (
 )
 from hedge_fund.domain.orders import Holding, Order, OrderAction, OrderPlan
 from hedge_fund.domain.risk import Violation
-from hedge_fund.redaction import builds_credential, json_safe, spells_credential, written_form
+from hedge_fund.redaction import (
+    builds_credential,
+    describe_cause,
+    exception_chain,
+    json_safe,
+    safe_lines,
+    spells_credential,
+    written_form,
+)
 
 G100_RUNS_DIR = "runs"
 UNRESOLVED = "unresolved"
@@ -105,9 +113,8 @@ class JsonG100ReportStore:
                 raise ValueError("the text would not read back exactly")
             decode_g100_report(loaded)
         except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:
-            raise ValueError(
-                f"{path.name}: G100 report would not decode: {type(exc).__name__}: {exc}"
-            ) from exc
+            problem = f"{path.name}: G100 report would not decode: {describe_cause(exc)}"
+            raise ValueError(safe_lines(problem)) from _safe_cause(exc)
         try:
             atomic_create(path, lambda tmp: tmp.write_text(body, encoding="utf-8"))
         except FileExistsError as exc:
@@ -128,9 +135,8 @@ class JsonG100ReportStore:
             try:
                 reports.append(decode_g100_report(json.loads(path.read_text(encoding="utf-8"))))
             except (KeyError, TypeError, ValueError, AttributeError, OverflowError, OSError) as exc:
-                raise ValueError(
-                    f"{path.name}: unreadable G100 report: {type(exc).__name__}: {exc}"
-                ) from exc
+                problem = f"{path.name}: unreadable G100 report: {describe_cause(exc)}"
+                raise ValueError(safe_lines(problem)) from _safe_cause(exc)
         return tuple(sorted(reports, key=lambda report: report.started_at))
 
 
@@ -225,6 +231,14 @@ def _broker_text(report: G100Report) -> Iterator[str]:
     for violation in report.violations:
         yield _str(violation.check)
         yield _str(violation.detail)
+
+
+def _safe_cause(exc: BaseException) -> BaseException | None:
+    """``exc`` unless it, or anything it chains to, quotes a configured credential."""
+    for link in exception_chain(exc):
+        if spells_credential(describe_cause(link)):
+            return None
+    return exc
 
 
 def _diagnostic(value: Any) -> str | None:

@@ -177,9 +177,16 @@ def _holds_any(text: str, variants: list[str]) -> bool:
 
 def _views(text: str, *, ascii_json: bool) -> tuple[str, ...]:
     """``text`` and every form downstream code makes of it: printed with its ANSI codes
-    stripped, written as UTF-8 JSON, and (for an id or a symbol that a snapshot or fill file
-    stores) as ASCII JSON; JSON's own quotes are not part of any view."""
-    views = (text, _ANSI.sub("", text), written_form(text))
+    stripped, shown by ``repr`` / ``ascii`` in a diagnostic (a BEL then ``PAYLOAD`` reads
+    ``\\x07PAYLOAD``), written as UTF-8 JSON, and (for an id or a symbol that a snapshot or fill
+    file stores) as ASCII JSON; the quotes of JSON, ``repr`` and ``ascii`` are not part of any view."""
+    views = (
+        text,
+        _ANSI.sub("", text),
+        repr(text)[1:-1],
+        ascii(text)[1:-1],
+        written_form(text),
+    )
     return (*views, json.dumps(text)[1:-1]) if ascii_json else views
 
 
@@ -304,6 +311,20 @@ def safe_str(exc: BaseException | None) -> str:
         raise
     except BaseException:  # noqa: BLE001  # a __str__ may raise even SystemExit
         return "<unprintable>"
+
+
+def exception_chain(exc: BaseException | None) -> Iterator[BaseException]:
+    """``exc`` and everything it chains to through ``__cause__`` and ``__context__``, each once
+    (a chain may loop back on itself)."""
+    seen: set[int] = set()
+    pending = [exc]
+    while pending:
+        link = pending.pop()
+        if link is None or id(link) in seen:
+            continue
+        seen.add(id(link))
+        yield link
+        pending += [link.__context__, link.__cause__]
 
 
 def describe_cause(exc: BaseException | None) -> str:

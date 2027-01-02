@@ -285,6 +285,24 @@ def test_r14_mask_secrets_drops_a_text_the_ascii_json_would_rebuild() -> None:
     assert "\\u00e9x" not in json.dumps(out)
 
 
+def test_r15_a_text_whose_repr_spells_the_credential_is_caught() -> None:
+    assert holds_secret("\x07PAYLOAD", ["x07PAYLOAD"])
+    assert holds_secret("\u00e9", ["\\xe9"])
+    assert not holds_secret("\x07OTHER", ["x07PAYLOAD"])
+
+
+def test_r15_the_exception_chain_follows_cause_and_context_once_each() -> None:
+    from hedge_fund.redaction import exception_chain
+
+    root = ValueError("a")
+    cause, context = KeyError("b"), KeyError("c")
+    root.__cause__, root.__context__ = cause, context
+    cause.__context__ = root
+
+    assert list(exception_chain(root)) == [root, cause, context]
+    assert list(exception_chain(None)) == []
+
+
 def test_r14_safe_lines_masks_a_credential_holding_a_newline_before_splitting(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

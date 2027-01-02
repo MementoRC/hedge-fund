@@ -222,6 +222,47 @@ def test_r8_a_saved_report_masks_a_credential_in_the_tracking_reason(
     )
 
 
+def test_r15_a_load_error_never_quotes_a_credential_or_chains_to_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "s3cret-token")
+    (tmp_path / "runs").mkdir()
+    (tmp_path / "runs" / "2025-03-31_20250331T233000Z.json").write_text(
+        json.dumps({"status": "s3cret-token"}), encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="unreadable G100 report") as caught:
+        JsonG100ReportStore(tmp_path).load_all()
+
+    assert "s3cret-token" not in str(caught.value)
+    assert caught.value.__cause__ is None
+
+
+def test_r15_a_save_error_never_quotes_a_credential_or_chains_to_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("G100_APCA_API_SECRET_KEY", "s3cret-token")
+    bad: Any = ("s3cret-token", 5)
+
+    with pytest.raises(ValueError, match="would not decode") as caught:
+        JsonG100ReportStore(tmp_path).save(report(planned_client_order_ids=bad))
+
+    assert "s3cret-token" not in str(caught.value)
+    assert caught.value.__cause__ is None
+
+
+def test_r15_a_clean_load_error_keeps_its_cause(tmp_path: Path) -> None:
+    (tmp_path / "runs").mkdir()
+    (tmp_path / "runs" / "2025-03-31_20250331T233000Z.json").write_text(
+        json.dumps({"status": "nope"}), encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="unreadable G100 report") as caught:
+        JsonG100ReportStore(tmp_path).load_all()
+
+    assert isinstance(caught.value.__cause__, ValueError)
+
+
 def test_r8_a_credential_written_with_its_quote_marks_is_not_in_the_saved_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

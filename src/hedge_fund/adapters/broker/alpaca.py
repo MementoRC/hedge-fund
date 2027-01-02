@@ -25,7 +25,13 @@ from hedge_fund.domain.ledger import OrderState, OrderStatus
 from hedge_fund.domain.orders import Holding, OrderAction
 from hedge_fund.engine.ledger import canonical_symbol
 from hedge_fund.ports.broker import BrokerError, OrderDataError
-from hedge_fund.redaction import describe_cause, holds_secret, mask_secrets, safe_str
+from hedge_fund.redaction import (
+    describe_cause,
+    exception_chain,
+    holds_secret,
+    mask_secrets,
+    safe_str,
+)
 
 BASE_URL = "https://paper-api.alpaca.markets"
 KEY_ID_ENV = "APCA_API_KEY_ID"
@@ -34,6 +40,7 @@ MIN_REQUEST_INTERVAL = 0.3  # seconds; stays under Alpaca's 200 requests per min
 MAX_RETRIES = 3
 BACKOFF_SECONDS = 1.0  # 1 s, 2 s, 4 s
 REQUEST_TIMEOUT = 30
+MAX_LISTED = 500  # Alpaca's page size for the order list
 
 ACCOUNT_PATH = "/v2/account"
 POSITIONS_PATH = "/v2/positions"
@@ -217,6 +224,34 @@ class AlpacaPaperBroker:
         raise BrokerError(f"{what}: HTTP {status}")
 
     @_sealed
+    def order_ids_since(self, since: datetime) -> tuple[str, ...]:
+        """The client_order_id of every order (any status) submitted after ``since``, newest
+        first. BrokerError on a body that is not an array of objects with string ids, or a page
+        of MAX_LISTED orders (the list may be cut short, so it cannot be trusted)."""
+        what = f"GET {ORDERS_PATH}"
+        response = self._get_response(
+            ORDERS_PATH,
+            {
+                "status": "all",
+                "after": since.isoformat(),
+                "limit": str(MAX_LISTED),
+                "direction": "desc",
+                "nested": "false",
+            },
+        )
+        if response.status_code != 200:
+            raise BrokerError(f"{what}: HTTP {response.status_code}")
+        body = _json(response, what)
+        if not isinstance(body, list):
+            raise BrokerError(f"{what}: body is not an array")
+        if len(body) >= MAX_LISTED:
+            raise BrokerError(f"{what}: {MAX_LISTED} orders or more, the list may be cut short")
+        ids = [entry.get("client_order_id") if isinstance(entry, dict) else None for entry in body]
+        if not all(isinstance(client_order_id, str) for client_order_id in ids):
+            raise BrokerError(f"{what}: an order has no client_order_id")
+        return tuple(cast(list[str], ids))
+
+    @_sealed
     def order_status(self, client_order_id: str) -> OrderStatus:
         """The order with ``client_order_id``, read-only.
 
@@ -277,7 +312,7 @@ class AlpacaPaperBroker:
         order_id, order_status, filled = _existing_order(
             _json(response, what), client_order_id, what
         )
-        if order_status in _DEAD_STATUSES and filled == 0:
+        if order_status in _DEAD_STATUSES and filled is not None and filled == 0:
             return _result(
                 request, SubmitStatus.REJECTED, reason=self._scrub(f"existing order {order_status}")
             )
@@ -322,14 +357,11 @@ class AlpacaPaperBroker:
 
     def _safe_cause(self, cause: BaseException | None) -> BaseException | None:
         """``cause`` unless it, its notes, or anything it chains to quotes a key or is a Requests
-        error (which carries the request, so the headers)."""
-        seen: set[int] = set()
-        link = cause
-        while link is not None and id(link) not in seen:  # a chain may loop back on itself
-            seen.add(id(link))
+        error (which carries the request, so the headers), along both ``__cause__`` and
+        ``__context__`` links."""
+        for link in exception_chain(cause):
             if isinstance(link, requests.RequestException) or self._holds_key(describe_cause(link)):
                 return None
-            link = link.__cause__ if link.__cause__ is not None else link.__context__
         return cause
 
     def _sealed_error(self, exc: BrokerError) -> BrokerError:
@@ -459,17 +491,19 @@ def _order_id(body: Any, what: str) -> str:
     return order_id
 
 
-def _existing_order(body: Any, client_order_id: str, what: str) -> tuple[str, str, Decimal]:
+def _existing_order(body: Any, client_order_id: str, what: str) -> tuple[str, str, Decimal | None]:
     """(id, status, filled_qty) of the looked-up order, which must carry ``client_order_id``.
 
-    ``filled_qty`` defaults to 0 when absent; a present one must be a finite, non-negative count.
+    ``filled_qty`` is None when absent (never assumed to be 0); a present one must be a finite,
+    non-negative count.
     """
     if not isinstance(body, dict) or body.get("client_order_id") != client_order_id:
         raise BrokerError(f"{what}: response is not the order {client_order_id!r}")
     order_id, status = body.get("id"), body.get("status")
     if not isinstance(order_id, str) or not order_id or not isinstance(status, str):
         raise BrokerError(f"{what}: order {client_order_id!r} lacks an id or a status")
-    return order_id, status, _filled_qty(body.get("filled_qty", "0"), what)
+    filled = _filled_qty(body["filled_qty"], what) if "filled_qty" in body else None
+    return order_id, status, filled
 
 
 def _order_status(body: Any, client_order_id: str) -> OrderStatus:
